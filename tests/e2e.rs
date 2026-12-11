@@ -30,6 +30,9 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlSslMode};
 
+/// Requests captured by the fake Loki: (Authorization header, JSON body).
+type Captured = Arc<Mutex<Vec<(String, Value)>>>;
+
 struct Env {
     config: AppConfig,
     base: String,
@@ -377,12 +380,12 @@ async fn full_batch_flow() {
     assert_eq!(verify["valid"], true, "{verify}");
 
     // ---- 6. Audit export: a fake Loki receives every event with auth. ----
-    let received: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let received: Captured = Arc::default();
     let fake_loki = Router::new()
         .route(
             "/loki/api/v1/push",
             post(
-                |State(store): State<Arc<Mutex<Vec<(String, Value)>>>>,
+                |State(store): State<Captured>,
                  headers: HeaderMap,
                  body: axum::Json<Value>| async move {
                     let auth = headers

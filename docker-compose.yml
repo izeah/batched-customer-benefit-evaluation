@@ -1,0 +1,74 @@
+# Local stack for the Batched Customer Benefit Evaluator.
+#
+#   oceanbase -> business rules + audit trail (MySQL mode, single node, "mini")
+#   sftp      -> stands in for both FTP endpoints in the brief:
+#                /inbound  = monthly customer data from the Customer Data system
+#                /outbound = customer benefits picked up by Core Banking
+#   app       -> the Rust/Axum Benefit Evaluator
+#
+# All images are multi-arch (amd64 + arm64), so they run natively on Apple
+# Silicon with OrbStack or Docker Desktop.
+
+name: benefit-evaluator
+
+services:
+  oceanbase:
+    image: oceanbase/oceanbase-ce:4.4.2-lts
+    environment:
+      MODE: mini                     # smallest footprint (~6 GB memory limit)
+      OB_TENANT_NAME: test           # MySQL-mode tenant -> user "root@test"
+      OB_TENANT_PASSWORD: ${DB_PASSWORD:-benefit_dev_password}
+      OB_DATABASE: ${DB_NAME:-benefit_evaluator}
+    ports:
+      - "2881:2881"
+    volumes:
+      - oceanbase-data:/root/ob
+      - oceanbase-obd:/root/.obd/cluster
+    healthcheck:
+      # Healthy only once bootstrap finished AND the tenant password is set,
+      # which is the very last step of the image's boot script.
+      test: ["CMD-SHELL", "obclient -h127.0.0.1 -P2881 -uroot@test -p\"$$OB_TENANT_PASSWORD\" -D\"$$OB_DATABASE\" -e 'SELECT 1'"]
+      interval: 10s
+      timeout: 5s
+      retries: 60
+      start_period: 120s            # first boot takes 2-5 minutes
+
+  sftp:
+    image: linuxserver/openssh-server:10.3_p1-r2-ls246
+    environment:
+      PUID: "1000"
+      PGID: "1000"
+      TZ: Asia/Jakarta
+      USER_NAME: ${SFTP_USER:-benefit}
+      USER_PASSWORD: ${SFTP_PASSWORD:-benefit_dev_password}
+      PASSWORD_ACCESS: "true"
+    ports:
+      - "2222:2222"
+    volumes:
+      - sftp-config:/config
+      - ./data/sftp/inbound:/config/inbound
+      - ./data/sftp/outbound:/config/outbound
+
+  app:
+    build: .
+    environment:
+      APP_HTTP_ADDR: 0.0.0.0:8080
+      DB_HOST: oceanbase
+      DB_PORT: "2881"
+      DB_USER: root@test
+      DB_PASSWORD: ${DB_PASSWORD:-benefit_dev_password}
+      DB_NAME: ${DB_NAME:-benefit_evaluator}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      RUST_LOG: ${RUST_LOG:-info,tower_http=info,sqlx=warn}
+    ports:
+      - "8080:8080"
+    depends_on:
+      oceanbase:
+        condition: service_healthy
+      sftp:
+        condition: service_started
+
+volumes:
+  oceanbase-data:
+  oceanbase-obd:
+  sftp-config:

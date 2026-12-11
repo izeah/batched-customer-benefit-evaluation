@@ -1,0 +1,46 @@
+[package]
+name = "benefit-evaluator"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+description = "Batched customer benefit evaluator: rule-driven (Zen Engine) benefit evaluation over monthly customer data"
+license = "MIT"
+publish = false
+
+[dependencies]
+# HTTP server
+axum = "0.8.9"
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "signal"] }
+tower-http = { version = "0.7", features = ["trace"] }
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Database (OceanBase speaks the MySQL wire protocol)
+sqlx = { version = "0.9.1", default-features = false, features = [
+    "runtime-tokio",
+    "mysql",
+    "macros",
+    "migrate",
+    "chrono",
+    "rust_decimal",
+] }
+
+# Rule engine
+zen-engine = "2.1.8"
+
+# Config, errors, logging
+dotenvy = "0.15"
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

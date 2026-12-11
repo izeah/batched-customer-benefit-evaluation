@@ -2,12 +2,18 @@
 .DEFAULT_GOAL := help
 
 help: ## Show available commands
-	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-12s %s\n", $$1, $$2}'
+	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-18s %s\n", $$1, $$2}'
 
-up: ## Build and start the whole stack in the background
+dirs:
+	@mkdir -p data/sftp/inbound data/sftp/outbound data/sftp/archive
+
+up: dirs ## Build and start the whole stack in the background
 	docker compose up -d --build
 
-db: ## Start only OceanBase + SFTP (for `cargo run` on the host)
+up-observability: dirs ## Stack + local Loki/Grafana (set LOKI_URL=http://loki:3100 in .env)
+	docker compose --profile observability up -d --build
+
+db: dirs ## Start only OceanBase + SFTP (for `cargo run` on the host)
 	docker compose up -d oceanbase sftp
 
 down: ## Stop the stack (keeps data volumes)
@@ -33,7 +39,19 @@ check: ## Format check, lint and tests (same as CI)
 	cargo clippy --all-targets -- -D warnings
 	cargo test
 
+e2e: ## End-to-end test against the running OceanBase + SFTP (`make db` first)
+	E2E=1 cargo test --release --test e2e -- --nocapture
+
+demo-data: dirs ## Drop a 10,000-customer December file into the SFTP inbound folder
+	cargo run --release --bin gen-data -- --customers 10000 --invalid 20 --out ./data/sftp/inbound
+
+scan: ## Process inbound files now (instead of waiting for the scheduler)
+	curl -s -X POST "localhost:8080/api/batches/scan?wait=true"; echo
+
+loadtest: dirs ## Batch + API load test against the running stack (CUSTOMERS=200000)
+	scripts/loadtest.sh
+
 sql: ## Open a SQL shell inside OceanBase
 	docker compose exec oceanbase sh -c 'obclient -h127.0.0.1 -P2881 -uroot@test -p"$$OB_TENANT_PASSWORD" -D"$$OB_DATABASE"'
 
-.PHONY: help up db down reset logs ps run test check sql
+.PHONY: help dirs up up-observability db down reset logs ps run test check e2e demo-data scan loadtest sql

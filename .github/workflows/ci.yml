@@ -3,12 +3,18 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      customers:
+        description: Customers in the load-test file
+        default: "200000"
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   check:
+    name: fmt, clippy, unit tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,8 +26,101 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
 
-  docker:
+  # Real OceanBase + SFTP + Loki, the containerised app, the end-to-end test
+  # and the load test, all from docker-compose.yml.
+  integration:
+    name: e2e + load test on OceanBase
     runs-on: ubuntu-latest
+    needs: check
+    timeout-minutes: 45
+    env:
+      DB_PASSWORD: ci_password
+      SFTP_PASSWORD: ci_password
+      LOKI_URL: http://loki:3100
+      LOKI_ENV_LABEL: ci
+      CUSTOMERS: ${{ inputs.customers || '200000' }}
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -t benefit-evaluator:ci .
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Start OceanBase, SFTP, Loki
+        run: |
+          mkdir -p data/sftp/inbound data/sftp/outbound data/sftp/archive
+          chmod -R 777 data
+          docker compose --profile observability up -d oceanbase sftp loki
+
+      - name: Build test binaries while OceanBase boots
+        run: cargo build --release --locked --all-targets
+
+      - name: Wait for OceanBase
+        run: |
+          for i in $(seq 1 90); do
+            state=$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q oceanbase)")
+            echo "oceanbase: $state"; [ "$state" = healthy ] && exit 0; sleep 10
+          done
+          docker compose logs oceanbase | tail -50; exit 1
+
+      - name: End-to-end test (OceanBase + SFTP)
+        env:
+          E2E: "1"
+          DB_HOST: 127.0.0.1
+          DB_PORT: "2881"
+          DB_USER: root@test
+          SFTP_HOST: 127.0.0.1
+          SFTP_PORT: "2222"
+          SFTP_USER: benefit
+        run: cargo test --release --locked --test e2e -- --nocapture
+
+      - name: Start the app container
+        run: |
+          docker compose up -d --build app
+          for i in $(seq 1 60); do
+            curl -fsS localhost:8080/health/ready && exit 0; sleep 5
+          done
+          docker compose logs app | tail -50; exit 1
+
+      - name: Load test
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/oha" https://github.com/hatoo/oha/releases/latest/download/oha-linux-amd64 \
+            && chmod +x "$RUNNER_TEMP/oha" || echo "oha download failed, API load test will be skipped"
+          OHA="$RUNNER_TEMP/oha" GEN_DATA=./target/release/gen-data API_DURATION=30s scripts/loadtest.sh
+          f=$(ls -t loadtest/results/*Z.md | head -1)
+          {
+            echo "## Load test on GitHub Actions ($(nproc) vCPU, $(free -g | awk '/Mem/{print $2}') GB RAM, OceanBase CE mini mode)"
+            cat "$f"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # One-line results as annotations (readable through the checks API).
+          python3 - "$f" <<'PY'
+          import re, sys
+          text = open(sys.argv[1]).read()
+          def grab(label):
+              m = re.search(r"\| " + re.escape(label) + r" \| ([^|]+) \|", text)
+              return m.group(1).strip() if m else "n/a"
+          print(f"::notice title=Batch load test::{grab('File')}; pipeline {grab('Pipeline time (download to archive)')}; {grab('Throughput')}; matches expected: {grab('Result matches generator')}")
+          print(f"::notice title=API load test::TPS {grab('Requests/s (TPS)')}; p50 {grab('Latency p50')}; p99 {grab('Latency p99')}; success {grab('Success rate')}")
+          PY
+
+      - name: Audit trail reached Loki and the chain verifies
+        run: |
+          sleep 5
+          curl -fsS localhost:8080/api/audit/export
+          curl -fsS localhost:8080/api/audit/verify | tee /tmp/verify.json
+          grep -q '"valid":true' /tmp/verify.json
+          count=$(curl -fsS -G localhost:3100/loki/api/v1/query_range \
+            --data-urlencode 'query={app="benefit-evaluator", kind="audit"}' \
+            --data-urlencode "start=$(( $(date +%s) - 3600 ))000000000" \
+            | python3 -c "import json,sys; r=json.load(sys.stdin)['data']['result']; print(sum(len(s['values']) for s in r))")
+          echo "audit lines in Loki: $count"
+          echo "::notice title=Loki::$count audit events found in Loki"
+          [ "$count" -gt 0 ]
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: loadtest-results
+          path: loadtest/results/
+
+      - name: Service logs on failure
+        if: failure()
+        run: docker compose logs --tail 200 app oceanbase sftp

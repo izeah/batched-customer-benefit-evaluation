@@ -129,15 +129,18 @@ impl RuleSet {
         period: Period,
     ) -> Result<Vec<BenefitGrant>, EvaluationError> {
         let mut grants = Vec::new();
+        // Build the input once; each rule gets its own deep copy so one
+        // decision can never see changes made by another.
+        let context = build_context(aggregate, period);
         for rule in self.rules.iter() {
-            let context = build_context(aggregate, period);
-            let result =
-                run_decision(&rule.decision, context).map_err(|message| EvaluationError {
+            let result = run_decision(&rule.decision, context.deep_clone()).map_err(|message| {
+                EvaluationError {
                     rule_code: rule.code.clone(),
                     rule_version: rule.version,
                     customer_id: aggregate.customer_id.clone(),
                     message,
-                })?;
+                }
+            })?;
             if let Some(payload) = result {
                 grants.push(BenefitGrant {
                     customer_id: aggregate.customer_id.clone(),

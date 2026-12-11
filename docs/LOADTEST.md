@@ -70,14 +70,49 @@ The first version rebuilt the rule input for every rule. Building it once per
 customer and giving each rule a deep copy cut the evaluation phase for 200k
 customers from **2,265 ms to 1,631 ms (-28%)**, total batch from 4.45 s to 3.30 s.
 
-## Run 2: GitHub Actions with OceanBase
+## Run 2: GitHub Actions with real OceanBase (11 Dec 2026)
 
 The `integration` job in `.github/workflows/ci.yml` runs the same script against
-the real stack from `docker-compose.yml` (OceanBase CE 4.4.2 LTS in mini mode,
-SFTP, the app container, local Loki). Results are in the job summary of each
-CI run and as an artifact. See the latest numbers recorded below.
+the real stack from `docker-compose.yml`. Every CI run repeats this; the numbers
+are in the job summary and the `loadtest-results` artifact.
+Recorded run: [48802238054](https://github.com/izeah/batched-customer-benefit-evaluation/actions/runs/48802238054) (commit `7f83bc8`).
 
-<!-- CI_RESULTS -->
+**Conditions:**
+
+| | |
+|---|---|
+| Machine | GitHub-hosted `ubuntu-latest` runner (public repository: 4 vCPU, 16 GB RAM) |
+| Database | **OceanBase CE 4.4.2 LTS**, `MODE=mini`, in Docker on the same runner |
+| SFTP | `linuxserver/openssh-server` container |
+| App | the production Docker image (distroless), started by `docker compose` |
+| Audit export | enabled, to a local Loki container |
+| Load generator | `oha` on the same runner |
+
+**Batch** (200,000 customers, 1,100,088 rows, 72.9 MB, 100 invalid rows):
+
+| Pipeline time | Rows/s | Customers/s | Benefits (expected = actual) |
+|---|---|---|---|
+| **2.80 s** | 392,748 | 71,403 | 24,655 ✔ |
+
+| download | parse + aggregate | evaluate | persist benefits | write file | upload | total |
+|---|---|---|---|---|---|---|
+| 264 | 747 | 1,218 | 457 | 34 | 41 | 2,801 |
+
+**API** (`POST /api/evaluate`, 30 s, 64 connections):
+
+| TPS | Success | p50 | p90 | p99 | p99.9 |
+|---|---|---|---|---|---|
+| **26,054** | 100% (781,638 requests) | 2.32 ms | 3.88 ms | 5.65 ms | 7.67 ms |
+
+**Also verified in the same job:** the end-to-end test passed against OceanBase
+(5,000 customers, duplicate, new rule version, failing file, audit, Loki export);
+after the load test `/api/audit/verify` returned `valid: true` and the audit
+events were found in Loki through its query API.
+
+Why the API number is lower than run 1: here the app runs inside Docker with
+OceanBase (6 GB memory limit, its own CPU use) and `oha` on the same 4 vCPUs.
+The batch is faster than run 1 because the runner's CPUs are faster per core
+and the database writes (`persist benefits`) were quicker on OceanBase.
 
 ## How to read these numbers in an interview
 

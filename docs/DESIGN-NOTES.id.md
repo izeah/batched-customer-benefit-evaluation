@@ -334,7 +334,10 @@ Lapisan bukti, dari yang paling cepat sampai paling dalam:
 - **"Bagaimana tahu hasilnya benar?"** Generator deterministik menghitung hasil yang
   diharapkan secara terpisah; e2e dan load test membandingkan persis, termasuk
   total cashback sampai ke sen.
-- **"Berapa TPS-nya?"** API dry-run: ~35,7 ribu request/detik, p99 ~4 ms di 4 vCPU
-  (load generator di mesin yang sama). Batch: ~333 ribu baris/detik, ~60 ribu
-  nasabah/detik; 1 juta nasabah dalam 16,6 detik. Hasil dengan OceanBase di CI ada
-  di LOADTEST.md.
+- **"Berapa TPS-nya?"** API dry-run: ~26 ribu request/detik dengan p99 5,7 ms di
+  OceanBase asli di CI (4 vCPU, app di Docker, load generator di mesin yang sama);
+  ~35,7 ribu request/detik, p99 ~4 ms di container development. Batch di OceanBase:
+  200 ribu nasabah / 1,1 juta baris dalam 2,8 detik (~393 ribu baris/detik,
+  ~71 ribu nasabah/detik); 1 juta nasabah / 5,5 juta baris dalam 16,6 detik di
+  container development. Setiap run dicek bahwa hasilnya persis benar. Kondisi
+  lengkap di LOADTEST.md.

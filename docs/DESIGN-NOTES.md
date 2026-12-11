@@ -337,6 +337,9 @@ Layers of evidence, from fastest to deepest:
 - **"How do you know the output is correct?"** Deterministic generator computes
   the expected result independently; e2e and load tests compare exactly,
   including the cashback total to the cent.
-- **"What TPS?"** API dry-run: ~35.7k requests/s, p99 ~4 ms on 4 vCPU (with
-  the load generator on the same machine). Batch: ~333k rows/s, ~60k
-  customers/s; 1M customers in 16.6 s. See LOADTEST.md for the OceanBase run in CI.
+- **"What TPS?"** API dry-run: ~26k requests/s with p99 5.7 ms on real
+  OceanBase in CI (4 vCPU, app in Docker, load generator on the same machine);
+  ~35.7k requests/s, p99 ~4 ms in the dev container. Batch on OceanBase:
+  200k customers / 1.1M rows in 2.8 s (~393k rows/s, ~71k customers/s);
+  1M customers / 5.5M rows in 16.6 s in the dev container. Every run checks
+  that the output is exactly right. Conditions in LOADTEST.md.

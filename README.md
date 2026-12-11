@@ -15,10 +15,13 @@ audit trail in OceanBase that is also shipped to Grafana Cloud.
 | Audit trail | Append-only, hash-chained table in OceanBase + export to Grafana Cloud Logs (Loki) |
 | Deployment | Docker Compose; multi-arch images (amd64 and Apple Silicon arm64); distroless runtime |
 
-**Measured** (details and conditions in [docs/LOADTEST.md](docs/LOADTEST.md)):
-1,000,000 customers / 5.5M rows processed in **16.6 s** on 4 vCPU
-(~333k rows/s, ~60k customers/s), output verified exact against the
-generator. Dry-run API: **~35.7k requests/s**, p99 ~4 ms.
+**Measured** (conditions in [docs/LOADTEST.md](docs/LOADTEST.md); every run
+checks the output is exactly right):
+
+| Run | Batch | API dry-run |
+|---|---|---|
+| CI, real OceanBase, app in Docker, 4 vCPU | 200k customers / 1.1M rows in **2.8 s** (~393k rows/s) | **26k TPS**, p99 5.7 ms |
+| Dev container, MySQL 8 stand-in, 4 vCPU | 1M customers / 5.5M rows in **16.6 s** (~333k rows/s), peak ~1 GB RAM | **35.7k TPS**, p99 4.0 ms |
 
 **Interview notes:** [docs/DESIGN-NOTES.md](docs/DESIGN-NOTES.md)
 (Bahasa Indonesia: [docs/DESIGN-NOTES.id.md](docs/DESIGN-NOTES.id.md)): why each

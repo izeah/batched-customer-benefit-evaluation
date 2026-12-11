@@ -1,0 +1,46 @@
+{
+  "nodes": [
+    { "id": "input", "name": "Customer month", "type": "inputNode", "content": {} },
+    {
+      "id": "table",
+      "name": "December mortgage rate",
+      "type": "decisionTableNode",
+      "content": {
+        "hitPolicy": "first",
+        "inputs": [
+          { "id": "month", "name": "Evaluation month", "field": "period.month" },
+          { "id": "applications", "name": "Mortgage applications this month", "field": "events.MORTGAGE.APPLICATION.count ?? 0" }
+        ],
+        "outputs": [
+          { "id": "eligible", "name": "Eligible", "field": "eligible" },
+          { "id": "benefitType", "name": "Benefit type", "field": "benefitType" },
+          { "id": "discount", "name": "Rate discount (percentage points)", "field": "rateDiscountPct" }
+        ],
+        "rules": [
+          {
+            "_id": "december-application",
+            "_description": "Applied for a mortgage in December: 0.50 pp lower rate",
+            "month": "12",
+            "applications": "> 0",
+            "eligible": "true",
+            "benefitType": "\"MORTGAGE_RATE_DISCOUNT\"",
+            "discount": "0.5"
+          },
+          {
+            "_id": "otherwise",
+            "month": "",
+            "applications": "",
+            "eligible": "false",
+            "benefitType": "",
+            "discount": ""
+          }
+        ]
+      }
+    },
+    { "id": "output", "name": "Benefit", "type": "outputNode", "content": {} }
+  ],
+  "edges": [
+    { "id": "e1", "sourceId": "input", "targetId": "table", "type": "edge" },
+    { "id": "e2", "sourceId": "table", "targetId": "output", "type": "edge" }
+  ]
+}

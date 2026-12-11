@@ -2,8 +2,9 @@
 #
 #   oceanbase -> business rules + audit trail (MySQL mode, single node, "mini")
 #   sftp      -> stands in for both FTP endpoints in the brief:
-#                /inbound  = monthly customer data from the Customer Data system
-#                /outbound = customer benefits picked up by Core Banking
+#                files/inbound  = monthly customer data from the Customer Data system
+#                files/outbound = customer benefits picked up by Core Banking
+#                files/archive  = processed inbound files
 #   app       -> the Rust/Axum Benefit Evaluator
 #
 # All images are multi-arch (amd64 + arm64), so they run natively on Apple
@@ -46,8 +47,9 @@ services:
       - "2222:2222"
     volumes:
       - sftp-config:/config
-      - ./data/sftp/inbound:/config/inbound
-      - ./data/sftp/outbound:/config/outbound
+      # One bind mount for all three folders: an SFTP rename (inbound ->
+      # archive) cannot cross mount points, so they must share one.
+      - ./data/sftp:/config/files
 
   app:
     build: .

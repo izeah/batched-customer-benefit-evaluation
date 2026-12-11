@@ -2,4 +2,9 @@
 //! (database, SFTP server, Grafana Cloud). Business logic lives in `domain`
 //! and never imports from here directly.
 
+pub mod audit_store;
+pub mod batch_store;
 pub mod db;
+pub mod loki;
+pub mod rule_store;
+pub mod sftp;

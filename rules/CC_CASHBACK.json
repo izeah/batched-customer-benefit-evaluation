@@ -1,0 +1,49 @@
+{
+  "nodes": [
+    { "id": "input", "name": "Customer month", "type": "inputNode", "content": {} },
+    {
+      "id": "table",
+      "name": "Credit card cashback",
+      "type": "decisionTableNode",
+      "content": {
+        "hitPolicy": "first",
+        "inputs": [
+          { "id": "spend", "name": "Credit card spend this month (IDR)", "field": "events.CREDIT_CARD.PURCHASE.sum ?? 0" }
+        ],
+        "outputs": [
+          { "id": "eligible", "name": "Eligible", "field": "eligible" },
+          { "id": "benefitType", "name": "Benefit type", "field": "benefitType" },
+          { "id": "rate", "name": "Cashback rate", "field": "cashbackRate" },
+          { "id": "amount", "name": "Cashback amount (IDR)", "field": "cashbackAmount" },
+          { "id": "currency", "name": "Currency", "field": "currency" }
+        ],
+        "rules": [
+          {
+            "_id": "spend-10m",
+            "_description": "Spend of at least IDR 10,000,000: 1% cashback, capped at IDR 500,000",
+            "spend": ">= 10000000",
+            "eligible": "true",
+            "benefitType": "\"CASHBACK\"",
+            "rate": "0.01",
+            "amount": "round(min([(events.CREDIT_CARD.PURCHASE.sum ?? 0) * 0.01, 500000]), 2)",
+            "currency": "\"IDR\""
+          },
+          {
+            "_id": "otherwise",
+            "spend": "",
+            "eligible": "false",
+            "benefitType": "",
+            "rate": "",
+            "amount": "",
+            "currency": ""
+          }
+        ]
+      }
+    },
+    { "id": "output", "name": "Benefit", "type": "outputNode", "content": {} }
+  ],
+  "edges": [
+    { "id": "e1", "sourceId": "input", "targetId": "table", "type": "edge" },
+    { "id": "e2", "sourceId": "table", "targetId": "output", "type": "edge" }
+  ]
+}

@@ -22,6 +22,78 @@ pub struct AppConfig {
     /// Address the HTTP server binds to, e.g. `0.0.0.0:8080`.
     pub http_addr: SocketAddr,
     pub database: DatabaseConfig,
+    pub sftp: SftpConfig,
+    pub batch: BatchConfig,
+    pub loki: Option<LokiConfig>,
+    /// Create the two programmes from the brief when the rule table is empty.
+    pub seed_default_rules: bool,
+}
+
+#[derive(Clone)]
+pub struct SftpConfig {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+    /// Pinned host key, `SHA256:...` (from `ssh-keygen -lf`). Empty = accept any.
+    pub host_key_fingerprint: Option<String>,
+    pub inbound_dir: String,
+    pub outbound_dir: String,
+    pub archive_dir: String,
+}
+
+impl fmt::Debug for SftpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SftpConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("password", &"***")
+            .field("host_key_fingerprint", &self.host_key_fingerprint)
+            .field("inbound_dir", &self.inbound_dir)
+            .field("outbound_dir", &self.outbound_dir)
+            .field("archive_dir", &self.archive_dir)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchConfig {
+    /// Poll the inbound folder automatically.
+    pub scheduler_enabled: bool,
+    pub poll_interval_secs: u64,
+    /// Fail the whole batch if more than this share of rows is invalid.
+    pub max_reject_ratio: f64,
+    /// Threads used to evaluate customers.
+    pub eval_workers: usize,
+    /// Rows per multi-row INSERT into customer_benefits.
+    pub insert_chunk_size: usize,
+    /// Local scratch directory for downloads and output files.
+    pub work_dir: String,
+}
+
+/// Grafana Cloud Logs (Loki) push endpoint. Absent = export disabled.
+#[derive(Clone)]
+pub struct LokiConfig {
+    /// e.g. `https://logs-prod-020.grafana.net` (the `/loki/api/v1/push` path is added).
+    pub url: String,
+    /// Grafana Cloud Loki user id (a number). Empty for a local Loki without auth.
+    pub user: String,
+    /// Grafana Cloud access policy token with the `logs:write` scope.
+    pub token: String,
+    /// Value of the `env` label, e.g. `local`, `staging`.
+    pub env_label: String,
+}
+
+impl fmt::Debug for LokiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LokiConfig")
+            .field("url", &self.url)
+            .field("user", &self.user)
+            .field("token", &"***")
+            .field("env_label", &self.env_label)
+            .finish()
+    }
 }
 
 #[derive(Clone)]
@@ -62,6 +134,12 @@ impl AppConfig {
             lookup(name).unwrap_or_else(|| default.to_string())
         };
 
+        let default_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .to_string();
+        let loki_url = get("LOKI_URL", "");
+
         Ok(Self {
             http_addr: parse("APP_HTTP_ADDR", get("APP_HTTP_ADDR", "0.0.0.0:8080"))?,
             database: DatabaseConfig {
@@ -72,6 +150,40 @@ impl AppConfig {
                 name: get("DB_NAME", "benefit_evaluator"),
                 max_connections: parse("DB_MAX_CONNECTIONS", get("DB_MAX_CONNECTIONS", "10"))?,
             },
+            sftp: SftpConfig {
+                host: get("SFTP_HOST", "127.0.0.1"),
+                port: parse("SFTP_PORT", get("SFTP_PORT", "2222"))?,
+                user: get("SFTP_USER", "benefit"),
+                password: get("SFTP_PASSWORD", ""),
+                host_key_fingerprint: Some(get("SFTP_HOST_KEY_FINGERPRINT", ""))
+                    .filter(|s| !s.is_empty()),
+                inbound_dir: get("SFTP_INBOUND_DIR", "files/inbound"),
+                outbound_dir: get("SFTP_OUTBOUND_DIR", "files/outbound"),
+                archive_dir: get("SFTP_ARCHIVE_DIR", "files/archive"),
+            },
+            batch: BatchConfig {
+                scheduler_enabled: parse("SCHEDULER_ENABLED", get("SCHEDULER_ENABLED", "true"))?,
+                poll_interval_secs: parse("POLL_INTERVAL_SECS", get("POLL_INTERVAL_SECS", "30"))?,
+                max_reject_ratio: parse(
+                    "BATCH_MAX_REJECT_RATIO",
+                    get("BATCH_MAX_REJECT_RATIO", "0.01"),
+                )?,
+                eval_workers: parse("EVAL_WORKERS", get("EVAL_WORKERS", &default_workers))?,
+                insert_chunk_size: parse("INSERT_CHUNK_SIZE", get("INSERT_CHUNK_SIZE", "1000"))?,
+                work_dir: get(
+                    "WORK_DIR",
+                    &std::env::temp_dir()
+                        .join("benefit-evaluator")
+                        .to_string_lossy(),
+                ),
+            },
+            loki: (!loki_url.is_empty()).then(|| LokiConfig {
+                url: loki_url.trim_end_matches('/').to_string(),
+                user: get("LOKI_USER", ""),
+                token: get("LOKI_TOKEN", ""),
+                env_label: get("LOKI_ENV_LABEL", "local"),
+            }),
+            seed_default_rules: parse("SEED_DEFAULT_RULES", get("SEED_DEFAULT_RULES", "true"))?,
         })
     }
 }
@@ -129,9 +241,24 @@ mod tests {
     }
 
     #[test]
-    fn debug_output_hides_password() {
-        let cfg = AppConfig::from_lookup(lookup(&[("DB_PASSWORD", "s3cret")])).unwrap();
+    fn debug_output_hides_secrets() {
+        let cfg = AppConfig::from_lookup(lookup(&[
+            ("DB_PASSWORD", "s3cret-db"),
+            ("SFTP_PASSWORD", "s3cret-sftp"),
+            ("LOKI_URL", "https://logs.example.net"),
+            ("LOKI_TOKEN", "glc_s3cret"),
+        ]))
+        .unwrap();
         let printed = format!("{cfg:?}");
         assert!(!printed.contains("s3cret"));
+    }
+
+    #[test]
+    fn loki_is_disabled_without_url() {
+        let cfg = AppConfig::from_lookup(lookup(&[])).unwrap();
+        assert!(cfg.loki.is_none());
+        let cfg =
+            AppConfig::from_lookup(lookup(&[("LOKI_URL", "https://x.grafana.net/")])).unwrap();
+        assert_eq!(cfg.loki.unwrap().url, "https://x.grafana.net");
     }
 }

@@ -6,11 +6,17 @@ rust-version = "1.94"
 description = "Batched customer benefit evaluator: rule-driven (Zen Engine) benefit evaluation over monthly customer data"
 license = "MIT"
 publish = false
+default-run = "benefit-evaluator"
+
+[[bin]]
+name = "gen-data"
+path = "src/bin/gen_data.rs"
 
 [dependencies]
 # HTTP server
 axum = "0.8.9"
-tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "signal"] }
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "fs", "io-util"] }
+futures = "0.3"
 tower-http = { version = "0.7", features = ["trace"] }
 
 # Serialization
@@ -25,10 +31,25 @@ sqlx = { version = "0.9.1", default-features = false, features = [
     "migrate",
     "chrono",
     "rust_decimal",
+    "json",
 ] }
 
 # Rule engine
 zen-engine = "2.1.8"
+zen-expression = "2.1.8"
+
+# Batch files: SFTP transport, CSV, money, hashing, ids
+russh = "0.66"
+russh-sftp = "4.0"
+csv = "1.4"
+rust_decimal = { version = "1.43", features = ["serde-str"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.29", features = ["v7", "serde"] }
+sha2 = "0.10"
+hex = "0.4"
+
+# Grafana Cloud (Loki push API)
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 
 # Config, errors, logging
 dotenvy = "0.15"
@@ -38,6 +59,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 [dev-dependencies]
+rust_decimal_macros = "1.40"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 

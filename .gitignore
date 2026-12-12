@@ -3,3 +3,4 @@
 # Local runtime data from docker compose bind mounts
 /data/
 .DS_Store
+/loadtest/results/

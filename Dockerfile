@@ -9,6 +9,7 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY migrations ./migrations
+COPY rules ./rules
 
 # BuildKit cache mounts keep the crate registry and compiled dependencies
 # between builds, so a code-only change rebuilds in seconds, not minutes.

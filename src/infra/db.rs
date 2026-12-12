@@ -38,3 +38,29 @@ pub fn connect_lazy(cfg: &DatabaseConfig) -> MySqlPool {
 pub async fn ping(pool: &MySqlPool) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT 1").execute(pool).await.map(|_| ())
 }
+
+/// Apply pending migrations from `migrations/` (embedded at compile time).
+///
+/// Locking is off: sqlx's MySQL migrator takes `GET_LOCK()`, which is not
+/// something to rely on across MySQL-compatible engines. One instance runs
+/// migrations at startup, which is enough for this deployment.
+pub async fn migrate(pool: &MySqlPool) -> Result<(), sqlx::migrate::MigrateError> {
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.set_locking(false);
+    migrator.run(pool).await
+}
+
+/// Wait until the database answers (OceanBase can take minutes on first boot).
+pub async fn wait_until_ready(pool: &MySqlPool, timeout: Duration) -> Result<(), sqlx::Error> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match ping(pool).await {
+            Ok(()) => return Ok(()),
+            Err(e) if tokio::time::Instant::now() >= deadline => return Err(e),
+            Err(e) => {
+                tracing::info!(error = %e, "waiting for database");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    }
+}

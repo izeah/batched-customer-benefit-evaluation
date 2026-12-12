@@ -1,6 +1,16 @@
+use std::{sync::Arc, time::Duration};
+
 use anyhow::Context;
-use benefit_evaluator::{config::AppConfig, http, infra::db, state::AppState};
-use tokio::net::TcpListener;
+use benefit_evaluator::{
+    config::AppConfig,
+    domain::audit::NewAuditEvent,
+    http,
+    infra::{audit_store, db, loki::LokiClient},
+    service::{audit_export, batch::BatchService, rules, scheduler},
+    state::AppState,
+};
+use serde_json::json;
+use tokio::{net::TcpListener, sync::Mutex};
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 #[tokio::main]
@@ -13,11 +23,56 @@ async fn main() -> anyhow::Result<()> {
     let config = AppConfig::from_env().context("invalid configuration")?;
     tracing::info!(?config, "starting benefit evaluator");
 
-    let state = AppState {
-        db: db::connect_lazy(&config.database),
-    };
-    let app = http::router(state);
+    // Database: wait for it, migrate, seed the default rules.
+    let pool = db::connect_lazy(&config.database);
+    db::wait_until_ready(&pool, Duration::from_secs(600))
+        .await
+        .context("database not reachable")?;
+    db::migrate(&pool)
+        .await
+        .context("database migration failed")?;
+    if config.seed_default_rules {
+        let created = rules::seed_defaults(&pool).await?;
+        if created > 0 {
+            tracing::info!(created, "seeded default benefit rules");
+        }
+    }
+    audit_store::append_now(
+        &pool,
+        NewAuditEvent::new("system", "SERVICE_STARTED", "service", "benefit-evaluator")
+            .details(json!({ "version": env!("CARGO_PKG_VERSION") })),
+    )
+    .await?;
 
+    // Audit export to Grafana Cloud (optional).
+    let export_status = Arc::new(Mutex::new(audit_export::ExportStatus::default()));
+    if let Some(loki) = config.loki.clone() {
+        let client = LokiClient::new(loki)?;
+        {
+            let mut s = export_status.lock().await;
+            s.enabled = true;
+            s.target = Some(client.push_url());
+        }
+        tracing::info!(target = %client.push_url(), "audit export to Loki enabled");
+        tokio::spawn(audit_export::run(
+            pool.clone(),
+            client,
+            export_status.clone(),
+        ));
+    } else {
+        tracing::info!("LOKI_URL not set: audit events stay in the database only");
+    }
+
+    // Batch scheduler.
+    let batches = BatchService::new(pool.clone(), config.sftp.clone(), config.batch.clone());
+    if config.batch.scheduler_enabled {
+        tokio::spawn(scheduler::run(
+            batches.clone(),
+            Duration::from_secs(config.batch.poll_interval_secs),
+        ));
+    }
+
+    let app = http::router(AppState::new(pool, batches, export_status));
     let listener = TcpListener::bind(config.http_addr)
         .await
         .with_context(|| format!("failed to bind {}", config.http_addr))?;

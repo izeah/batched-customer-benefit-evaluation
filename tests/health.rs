@@ -5,7 +5,9 @@ use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
-use benefit_evaluator::{config::AppConfig, http, infra::db, state::AppState};
+use benefit_evaluator::{
+    config::AppConfig, http, infra::db, service::batch::BatchService, state::AppState,
+};
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
@@ -17,9 +19,9 @@ fn app_without_database() -> axum::Router {
         _ => None,
     })
     .unwrap();
-    http::router(AppState {
-        db: db::connect_lazy(&config.database),
-    })
+    let pool = db::connect_lazy(&config.database);
+    let batches = BatchService::new(pool.clone(), config.sftp.clone(), config.batch.clone());
+    http::router(AppState::new(pool, batches, Default::default()))
 }
 
 async fn get(app: axum::Router, path: &str) -> (StatusCode, Value) {

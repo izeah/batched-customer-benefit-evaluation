@@ -1,53 +1,114 @@
+use std::time::Duration;
+
 use axum::{
     Json,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    domain::audit::NewAuditEvent,
     error::{AppError, AppResult},
-    infra::batch_store::{self, BatchRow, BenefitRow, RejectionRow},
-    service::batch::ScanError,
+    infra::{
+        audit_store,
+        batch_store::{self, BatchRow, BenefitRow, RejectionRow},
+        scan_request_store::{self, ScanRequestRow},
+    },
     state::AppState,
 };
 
 #[derive(Deserialize)]
 pub struct ScanQuery {
-    /// `true`: run the scan in the request and return the report.
+    /// `true`: wait until the worker has run the scan and return its report.
     #[serde(default)]
     wait: bool,
 }
 
-/// Trigger an SFTP scan now instead of waiting for the scheduler.
+/// Ask the worker to scan the SFTP inbound folder now, instead of waiting for
+/// its schedule. The API does not run the batch itself: it queues a request in
+/// the database and the worker picks it up within about a second.
+///
+/// - `202` + the request: queued (`?wait=true` also returns 202 if the worker
+///   has not finished within `SCAN_WAIT_TIMEOUT_SECS`; poll the status URL).
+/// - `200` + the scan report: finished (`?wait=true`).
 pub async fn scan(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<ScanQuery>,
 ) -> AppResult<(StatusCode, Json<Value>)> {
+    // The header is optional here: a scan changes no business data, but we
+    // still record who asked when we know it.
+    let requested_by = super::actor(&headers).unwrap_or_else(|_| "anonymous".into());
+    let (id, joined) = scan_request_store::request(&state.db, &requested_by).await?;
+    if !joined {
+        audit_store::append_now(
+            &state.db,
+            NewAuditEvent::new(&requested_by, "SCAN_REQUESTED", "scan_request", &id),
+        )
+        .await?;
+    }
+
     if q.wait {
-        return match state.batches.scan().await {
-            Ok(report) => Ok((
-                StatusCode::OK,
-                Json(serde_json::to_value(report).map_err(anyhow::Error::from)?),
-            )),
-            Err(ScanError::Busy) => Err(AppError::Conflict("a scan is already running".into())),
-            Err(ScanError::Failed(e)) => Err(AppError::Internal(e)),
-        };
-    }
-    if state.batches.is_scanning() {
-        return Err(AppError::Conflict("a scan is already running".into()));
-    }
-    let batches = state.batches.clone();
-    tokio::spawn(async move {
-        if let Err(e) = batches.scan().await {
-            tracing::warn!(error = %e, "manual scan failed");
+        let deadline = tokio::time::Instant::now() + state.scan_wait_timeout;
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let Some(row) = scan_request_store::find(&state.db, &id).await? else {
+                break;
+            };
+            if row.status == scan_request_store::DONE {
+                let mut report = parse_report(row.report.as_deref());
+                report["request_id"] = json!(id);
+                return Ok((StatusCode::OK, Json(report)));
+            }
+            if row.status == scan_request_store::FAILED {
+                return Err(AppError::Internal(anyhow::anyhow!(
+                    "scan request {id} failed: {}",
+                    row.error.unwrap_or_default()
+                )));
+            }
         }
-    });
+    }
+
     Ok((
         StatusCode::ACCEPTED,
-        Json(json!({ "status": "scan started" })),
+        Json(json!({
+            "request_id": id,
+            "status": scan_request_store::PENDING,
+            "joined_existing_request": joined,
+            "status_url": format!("/api/batches/scan-requests/{id}"),
+        })),
     ))
+}
+
+#[derive(Serialize)]
+pub struct ScanRequestView {
+    #[serde(flatten)]
+    request: ScanRequestRow,
+    report: Value,
+}
+
+/// Where a manual scan request stands, with the report once it is done.
+pub async fn scan_request(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> AppResult<Json<ScanRequestView>> {
+    let request = scan_request_store::find(&state.db, &id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("scan request {id} not found")))?;
+    let report = if request.is_finished() {
+        parse_report(request.report.as_deref())
+    } else {
+        Value::Null
+    };
+    Ok(Json(ScanRequestView { request, report }))
+}
+
+fn parse_report(report: Option<&str>) -> Value {
+    report
+        .and_then(|r| serde_json::from_str(r).ok())
+        .unwrap_or_else(|| json!({ "files": [] }))
 }
 
 #[derive(Deserialize)]

@@ -1,16 +1,27 @@
-# Local stack for the Batched Customer Benefit Evaluator.
+# Stack "infra": what the app and worker stacks share, started first.
 #
-#   oceanbase -> business rules + audit trail (MySQL mode, single node, "mini")
+#   oceanbase -> business rules, batches, scan requests, audit trail (MySQL mode, "mini")
 #   sftp      -> stands in for both FTP endpoints in the brief:
 #                files/inbound  = monthly customer data from the Customer Data system
 #                files/outbound = customer benefits picked up by Core Banking
 #                files/archive  = processed inbound files
-#   app       -> the Rust/Axum Benefit Evaluator
+#   loki + grafana (profile "observability") -> local audit trail viewer
+#
+# The three stacks (infra, app, worker) are separate Compose projects joined by
+# one Docker network, "benefit-evaluator". This stack creates it; app and worker
+# join it as an external network and reach these services by name
+# (oceanbase:2881, sftp:2222, loki:3100).
+#
+#   make up-infra            # or: docker compose -f compose.infra.yml up -d --wait
 #
 # All images are multi-arch (amd64 + arm64), so they run natively on Apple
 # Silicon with OrbStack or Docker Desktop.
 
-name: benefit-evaluator
+name: infra
+
+networks:
+  default:
+    name: benefit-evaluator
 
 services:
   oceanbase:
@@ -33,6 +44,7 @@ services:
       timeout: 5s
       retries: 60
       start_period: 120s            # first boot takes 2-5 minutes
+    restart: unless-stopped
 
   sftp:
     image: linuxserver/openssh-server:10.3_p1-r2-ls246
@@ -50,50 +62,23 @@ services:
       # One bind mount for all three folders: an SFTP rename (inbound ->
       # archive) cannot cross mount points, so they must share one.
       - ./data/sftp:/config/files
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 2222 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
 
-  app:
-    build: .
-    environment:
-      APP_HTTP_ADDR: 0.0.0.0:8080
-      DB_HOST: oceanbase
-      DB_PORT: "2881"
-      DB_USER: root@test
-      DB_PASSWORD: ${DB_PASSWORD:-benefit_dev_password}
-      DB_NAME: ${DB_NAME:-benefit_evaluator}
-      LOG_FORMAT: ${LOG_FORMAT:-json}
-      RUST_LOG: ${RUST_LOG:-info,tower_http=info,sqlx=warn}
-      SFTP_HOST: sftp
-      SFTP_PORT: "2222"
-      SFTP_USER: ${SFTP_USER:-benefit}
-      SFTP_PASSWORD: ${SFTP_PASSWORD:-benefit_dev_password}
-      SFTP_HOST_KEY_FINGERPRINT: ${SFTP_HOST_KEY_FINGERPRINT:-}
-      SCHEDULER_ENABLED: ${SCHEDULER_ENABLED:-true}
-      POLL_INTERVAL_SECS: ${POLL_INTERVAL_SECS:-30}
-      BATCH_MAX_REJECT_RATIO: ${BATCH_MAX_REJECT_RATIO:-0.01}
-      WORK_DIR: /tmp/benefit-evaluator
-      # Audit export. Empty LOKI_URL = disabled. Grafana Cloud or local Loki:
-      # see README "Audit trail in Grafana".
-      LOKI_URL: ${LOKI_URL:-}
-      LOKI_USER: ${LOKI_USER:-}
-      LOKI_TOKEN: ${LOKI_TOKEN:-}
-      LOKI_ENV_LABEL: ${LOKI_ENV_LABEL:-local}
-    ports:
-      - "8080:8080"
-    depends_on:
-      oceanbase:
-        condition: service_healthy
-      sftp:
-        condition: service_started
-
-  # ---- Optional local observability (docker compose --profile observability up) ----
+  # ---- Optional local observability (make up-observability) ----
   # A local Loki + Grafana to see the audit trail without a Grafana Cloud
-  # account. Point the app at it with LOKI_URL=http://loki:3100.
+  # account. Point the worker at it with LOKI_URL=http://loki:3100 in .env.
   loki:
     image: grafana/loki:3.7.11
     profiles: ["observability"]
     command: -config.file=/etc/loki/local-config.yaml
     ports:
       - "3100:3100"
+    restart: unless-stopped
 
   grafana:
     image: grafana/grafana:13.3.3
@@ -108,6 +93,7 @@ services:
       - "3000:3000"
     depends_on:
       - loki
+    restart: unless-stopped
 
 volumes:
   oceanbase-data:

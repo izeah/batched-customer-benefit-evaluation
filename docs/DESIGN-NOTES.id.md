@@ -38,11 +38,13 @@ Core Banking, dan menyimpan audit trail yang bisa membuktikan keutuhannya sendir
 ```text
 Sistem Customer Data                  Benefit Evaluator                                Core Banking
 --------------------                  -----------------                                ------------
-upload customer_events_202612.csv -->  1. scheduler (tiap 30 detik) atau POST /api/batches/scan
+upload customer_events_202612.csv -->  1. worker: scan terjadwal (tiap 30 detik), atau
+                                          permintaan scan dari POST /api/batches/scan
 upload ...csv.done (berisi SHA-256)    2. melihat marker .done -> file sudah lengkap
                                        3. download file sambil menghitung SHA-256
                                        4. cocokkan hash dengan isi marker
-                                       5. "klaim" file berdasarkan hash di OceanBase (idempotensi)
+                                       5. "klaim" file berdasarkan hash di OceanBase (idempotensi),
+                                          berupa lease yang diperpanjang tiap 30 detik
                                        6. ambil versi aturan yang AKTIF, compile sekali
                                        7. baca CSV secara streaming: validasi tiap baris,
                                           gabungkan baris valid jadi satu agregat per nasabah
@@ -55,9 +57,13 @@ upload ...csv.done (berisi SHA-256)    2. melihat marker .done -> file sudah len
                                       12. tandai batch COMPLETED + tulis audit event
                                           dalam SATU transaksi
                                       13. pindahkan file masuk ke folder archive
-                                      14. exporter audit mengirim event baru ke
-                                          Grafana Cloud (Loki)
+                                      14. exporter audit (juga di worker) mengirim
+                                          event baru ke Grafana Cloud (Loki)
 ```
+
+Langkah 1 sampai 14 semuanya jalan di proses **worker**. Proses **API** hanya
+melayani HTTP: kelola aturan, dry-run, query batch dan audit, dan menitipkan
+permintaan scan manual. Lihat bagian 5.10.
 
 Kalau ada yang gagal di langkah 6 sampai 11, batch ditandai FAILED beserta
 alasannya, baris benefit yang sudah tersimpan dihapus, audit `BATCH_FAILED`
@@ -95,13 +101,16 @@ aturan + Zen Engine) -> FTP -> Core Banking, audit ke Grafana Cloud. Di dalam
 kotak itu, brief meminta **solusi paling sederhana yang memenuhi semua requirement**.
 Maka:
 
-- **Satu service, bukan microservices.** Satu binary Rust mengerjakan ingest,
-  evaluasi, output, API admin aturan, dan ekspor audit. Batch bulanan tidak butuh
-  queue, cluster scheduler, atau komunikasi antar service. Setiap komponen tambahan
-  berarti tambahan yang harus di-deploy, dimonitor, dan diamankan.
+- **Satu codebase dan satu image, dua proses, bukan microservices.** Satu binary
+  Rust mengerjakan ingest, evaluasi, output, API admin aturan, dan ekspor audit,
+  tapi dijalankan dalam dua peran: `api` (hanya HTTP) dan `worker` (scheduler,
+  pipeline batch, ekspor audit), ditambah job sekali jalan `migrate`. Keduanya
+  hanya berbagi database; tidak ada panggilan antar service, tidak ada message
+  broker, tidak ada cluster scheduler. Bagian 5.10 menjelaskan kenapa pemisahan
+  ini layak dan kenapa berhenti di situ.
 - **Database adalah satu-satunya state.** Aturan, versi, batch, registry
-  idempotensi, dan audit log semuanya di OceanBase. Service-nya stateless, jadi
-  instance kedua bisa dijalankan kapan saja (lihat bagian 7).
+  idempotensi, permintaan scan, dan audit log semuanya di OceanBase. Kedua proses
+  stateless, jadi masing-masing bisa ditambah kapan saja (lihat bagian 7).
 - **Layer di dalam service:** `http` (routing, JSON) -> `service` (use case) ->
   `domain` (logika bisnis murni, tanpa I/O) + `infra` (OceanBase, SFTP, Loki).
   Layer domain diuji tanpa Docker; rule engine, agregasi, validasi, dan hash chain
@@ -120,6 +129,10 @@ Maka:
 | **Batch all-or-nothing** | jalur gagal | Bank tidak boleh membayar cashback setengah bulan hanya karena baris ke-3.000.001 rusak. Ambang reject (default 1%) menentukan "lewati baris rusak" atau "hentikan". |
 | **Transactional outbox** | ekspor audit ke Loki | Audit event ditulis dalam transaksi DB yang sama dengan perubahannya. Exporter di background mengirimnya ke Grafana Cloud dengan cursor. Kalau Grafana Cloud mati, tidak ada yang hilang. |
 | **Hash chain (bukti anti-manipulasi)** | `audit_events.prev_hash/hash` | Mengubah atau menghapus baris audit lama akan memutus rantai; `GET /api/audit/verify` menemukan event pertama yang rusak. |
+| **Pemisahan API / worker** | `benefit-evaluator api` dan `... worker` | Trafik request dan kerja background punya profil beban, kegagalan, dan skala yang berbeda; dipisah supaya batch 5 juta baris tidak memperlambat API, dan masing-masing bisa restart dan di-scale sendiri. |
+| **Database sebagai antrian kerja** | `scan_requests` | API menitipkan scan manual ke worker tanpa perlu tahu worker ada di mana. `UPDATE ... WHERE status = 'PENDING'` bersyarat memastikan tiap permintaan diambil tepat satu worker. |
+| **Lease + heartbeat (dengan fencing)** | klaim `inbound_files` | Klaim kedaluwarsa kalau tidak diperpanjang, jadi worker yang mati tidak membuat file macet; pemilik mengecek ulang klaimnya sebelum publish dan hanya commit selama masih pemiliknya, jadi worker yang lambat tidak bisa publish setelah kehilangan klaim. |
+| **Leader election lewat lease** | `audit_export_cursor.lease_owner` | Dengan beberapa worker, hanya satu yang ekspor ke Loki pada satu waktu; yang lain mengambil alih kalau ia berhenti. |
 | **Data parallelism** | evaluasi | Nasabah saling independen, jadi dibagi per chunk, satu per core CPU. Tidak ada lock selama evaluasi. |
 
 ## 5. Keputusan desain utama dan alternatif yang dipertimbangkan
@@ -223,7 +236,104 @@ diberikan yang disimpan (sekitar 12% nasabah di data uji), dengan multi-row
   ~50 MB, tanpa shell, non-root. Semua image multi-arch (jalan di Apple Silicon).
 - Konfigurasi hanya dari environment variable; secret tidak pernah dicetak
   (implementasi `Debug` khusus yang menyamarkannya, ada unit test-nya).
-- Migrasi jalan saat startup; dua program dari brief di-seed kalau tabel aturan kosong.
+- Migrasi jalan di job sekali jalan `migrate` (service compose; di production bisa
+  Kubernetes Job atau init container) sebelum API dan worker start; job ini juga
+  men-seed dua program dari brief kalau tabel aturan kosong. API dan worker hanya
+  menunggu sampai skema terbaru. Lock migrasi sqlx (`GET_LOCK`) dimatikan karena
+  tidak bisa diandalkan di semua engine yang kompatibel MySQL, jadi aturan "hanya
+  satu proses yang migrasi" dijamin oleh cara deploy.
+- Di lokal, deployment-nya **tiga project Docker Compose**: `infra` (OceanBase,
+  SFTP, Loki/Grafana opsional; pemilik volume dan pembuat network
+  `benefit-evaluator`), `app` (migrate + API), dan `worker`. App dan worker
+  bergabung ke network itu sebagai external dan memanggil service bersama
+  lewat nama. Jadi `make up-app` / `make down-worker` menyalakan, mematikan,
+  atau me-rebuild satu sisi tanpa menyentuh sisi lain, sama seperti nanti di
+  production keduanya jadi dua rilis terpisah (database-nya managed service).
+  `migrate` ada di stack app karena API yang dirilis duluan; worker tidak pernah
+  migrasi, ia menunggu sampai skema terbaru, jadi urutan start kedua stack bebas.
+- Healthcheck Docker untuk kedua service memanggil binary-nya sendiri
+  (`benefit-evaluator healthcheck URL`), karena image distroless tidak punya shell
+  atau curl. Keduanya `restart: unless-stopped`; worker diberi waktu 2 menit saat
+  dihentikan untuk menyelesaikan batch yang sedang jalan.
+
+### 5.10 API dan worker sebagai proses terpisah
+
+**Sebelumnya:** satu proses menjalankan API HTTP, scheduler `tokio::time::interval`
+yang scan SFTP tiap 30 detik, pipeline batch, dan exporter Loki.
+**Sekarang:** `benefit-evaluator api` hanya melayani HTTP; `benefit-evaluator
+worker` menjalankan scheduler, permintaan scan manual, pipeline batch, dan
+exporter. Kode sama, image sama, command berbeda.
+
+**Kenapa dipisah?**
+
+- **Isolasi beban.** Batch memakai semua core untuk evaluasi dan banyak memori
+  (~1 GB untuk 1 juta nasabah). Dalam satu proses, itu berebut dengan request API;
+  panggilan admin aturan atau dry-run tidak boleh jadi lambat gara-gara batch
+  bulanan sedang jalan. Sekarang API bisa diberi limit CPU/memori kecil dan worker
+  limit besar.
+- **Isolasi kegagalan.** Kalau batch membuat worker crash (kehabisan memori, panic
+  di library native), API tetap hidup dan tetap menjawab. Kalau API di-redeploy,
+  batch yang sedang jalan tidak ikut mati.
+- **Scaling sendiri-sendiri.** API di-scale sesuai trafik request (berapa pun
+  replika di belakang load balancer). Worker di-scale sesuai jumlah file. Dulu,
+  menambah instance untuk trafik API juga menambah scheduler yang polling SFTP.
+- **Operasional lebih jelas.** Tiap sisi punya stack Compose sendiri:
+  `make logs-worker` adalah log batch, `make down-app` mematikan API sementara
+  worker tetap memproses file (dan sebaliknya); masing-masing punya health
+  check, restart policy, dan timeout stop sendiri.
+
+**Cara API meminta scan sekarang.** API tidak pernah menyentuh SFTP. `POST
+/api/batches/scan` menulis baris `PENDING` di `scan_requests`; worker mengecek
+tabel itu tiap detik, mengambil semua permintaan yang menunggu (`UPDATE ... SET
+RUNNING WHERE id = ? AND status = 'PENDING'`, jadi dua worker tidak pernah
+mengambil yang sama), menjalankan satu scan, lalu menulis laporannya kembali.
+Dengan `?wait=true` API menunggu baris itu selesai dan mengembalikan laporannya,
+jadi `make scan` dan e2e test tetap jalan seperti sebelumnya. Kalau sudah ada
+permintaan yang menunggu, permintaan baru ikut ke situ, tidak bikin antrian baru.
+
+**Alternatif yang dipertimbangkan.**
+
+| Opsi | Kenapa tidak (di sini) |
+|---|---|
+| Tetap satu proses, tambah flag untuk mematikan scheduler | Tetap satu deployable, API tetap menjalankan scan manual, dan tidak ada yang mencegah dua instance dengan flag menyala scan bersamaan. |
+| Crate / repo / image terpisah | Kerja build dan rilis bertambah tanpa manfaat: kedua peran memakai domain, store, dan config yang sama. Satu image dengan subcommand itu pola umum (Rails/Sidekiq, management command Django). |
+| Message broker (RabbitMQ, Kafka, Redis) antara API dan worker | Satu cluster lagi untuk dijalankan, hanya untuk beberapa scan manual per bulan. Database sudah ada, transaksional, dan merupakan system of record. Polling satu tabel ber-index sekali per detik bebannya bisa diabaikan. |
+| Kubernetes CronJob (atau crontab host) sebagai ganti worker yang selalu jalan | Cocok untuk production di Kubernetes: `worker` bisa ditambah mode `--once`. Tapi worker yang selalu jalan juga melayani permintaan manual dalam satu detik dan bisa berhenti dengan rapi; untuk Docker Compose ini yang paling sederhana. |
+| API memanggil worker lewat HTTP (proxy) | API harus tahu alamat worker, dan rusak kalau worker lebih dari satu. |
+
+**Apakah dua worker bisa memproses file yang sama?** Tidak.
+
+1. Klaim file adalah `INSERT IGNORE` pada primary key SHA-256: hanya satu worker
+   yang menang; yang lain melihat `in_progress` dan lanjut. Isi yang sama dikirim
+   lagi nanti: `duplicate`.
+2. Klaim itu sebuah **lease**: pemiliknya memperbarui `updated_at` tiap 30 detik
+   (`BATCH_CLAIM_LEASE_SECS / 4`). Kalau worker mati (container di-kill, OOM,
+   mesin hilang), klaim berhenti diperpanjang; setelah 120 detik worker lain boleh
+   mengambil alih lewat satu `UPDATE` bersyarat yang mengecek ulang pemilik dan
+   umur klaim, jadi hanya satu pengambilalihan yang menang. Batch milik worker
+   yang mati ditutup `FAILED` ("abandoned", audit `BATCH_ABANDONED`) dan benefit
+   setengah jadinya dihapus.
+3. **Fencing:** sebelum upload ke Core Banking, worker mengecek bahwa klaim masih
+   miliknya, dan update akhir `COMPLETED` hanya berhasil `WHERE batch_id =
+   <milikku>`. Worker yang sempat "membeku" melewati lease-nya tidak bisa publish
+   atau commit. Celah yang tersisa (membeku > 2 menit tepat di antara cek dan
+   upload) hanya membuat file output yang sama ditulis ulang dengan nama dan isi
+   yang sama, yang memang harus bisa diterima Core Banking karena pengiriman SFTP
+   bisa diulang.
+4. Sebelum dipisah, celah ini juga ada: proses yang di-kill meninggalkan file
+   `PROCESSING` selamanya. Lease menutupnya.
+
+**Exporter audit** juga pindah ke worker (itu kerja background), dan exporter
+harus cuma satu; kalau dua, keduanya membaca cursor yang sama dan mengirim event
+yang sama dua kali. Dengan beberapa replika worker, lease pada baris cursor
+(`lease_owner`, `lease_until`, 30 detik, diperpanjang tiap putaran) memilih satu
+exporter; kalau ia berhenti, yang lain mengambil alih dalam 30 detik. Statusnya
+(target, sukses terakhir, error terakhir) disimpan di samping cursor, jadi `GET
+/api/audit/export` di API tetap bisa menampilkannya.
+
+**Biayanya.** Satu tabel baru (`scan_requests`), enam kolom di
+`audit_export_cursor`, job `migrate`, tiga file Compose (bukan satu), endpoint health di worker,
+dan scan manual sekarang butuh sampai satu interval polling (1 detik) untuk mulai.
 
 ## 6. Kenapa Rust (dibanding Go) untuk workload ini?
 
@@ -248,10 +358,12 @@ ujung, dan throughput stabil tanpa tuning GC. Biayanya: lebih banyak waktu
 ## 7. Bagaimana kalau perlu skala lebih besar?
 
 - **Vertikal:** evaluasi naik sesuai jumlah core (`EVAL_WORKERS`).
-- **Horizontal:** pecah file bulanan (per rentang customer id) jadi beberapa file;
-  beberapa instance bisa memproses file berbeda bersamaan. Klaim file
-  (`INSERT IGNORE` pada primary key SHA-256) dan lock chain head audit sudah aman
-  untuk banyak instance.
+- **Horizontal:** API dan worker di-scale terpisah
+  (`docker compose -f compose.worker.yml up -d --scale worker=3`; port worker tidak di-publish, jadi
+  replika tidak bentrok). Supaya beberapa worker bisa mengerjakan satu bulan,
+  pecah file bulanan (per rentang customer id) jadi beberapa file; tiap worker
+  mengklaim file yang berbeda. Klaim file (lease), antrian permintaan scan, lease
+  ekspor, dan lock chain head audit semuanya aman untuk banyak instance.
 - **Batas memori:** di atas ~10 juta nasabah per file, sort/partisi file dulu
   (external sort per customer id), lalu agregasi per nasabah dengan memori konstan.
 - **Database:** OceanBase terdistribusi; `customer_benefits` bisa dipartisi per periode.
@@ -323,6 +435,25 @@ Lapisan bukti, dari yang paling cepat sampai paling dalam:
 - Tanggal berlaku aturan (`valid_from`/`valid_to`) supaya program bisa dijadwalkan.
 
 ## 12. Pertanyaan yang mungkin muncul, jawaban singkat
+
+- **"Kenapa scheduler jadi worker terpisah?"** Profil beban, kegagalan, dan skala
+  berbeda dari API: batch tidak boleh memperlambat API, crash di satu sisi tidak
+  boleh menjatuhkan sisi lain, dan masing-masing di-scale sendiri. Image sama,
+  command beda, jadi biayanya hampir nol. (Bagian 5.10.)
+- **"Bagaimana API memicu batch kalau API tidak menjalankan batch?"** API menulis
+  baris di `scan_requests`; worker mengambilnya dalam satu detik dan menulis
+  laporannya kembali. Database jadi antriannya; tidak perlu broker.
+- **"Kalau worker mati di tengah batch?"** Klaim filenya adalah lease yang
+  diperpanjang tiap 30 detik. Setelah 120 detik tanpa perpanjangan, worker lain
+  mengambil alih file itu, menutup batch yang mati sebagai abandoned, lalu
+  memproses file sekali.
+- **"Dua worker, satu file?"** Satu menang klaim, yang lain melewatinya
+  (`in_progress`). Diuji di e2e test dengan dua worker terjadwal.
+- **"Kenapa tiga stack Compose?"** Supaya app dan worker benar-benar dideploy
+  terpisah: mematikan, me-rebuild, atau men-scale satu sisi tidak menyentuh sisi
+  lain. Bagian bersama (database, SFTP) punya stack sendiri, seperti database
+  managed di production. Demo: `make down-app`, worker tetap memproses file
+  berikutnya.
 
 - **"Kenapa tidak pakai message queue?"** Batch bulanan; queue menambah cluster dan
   tidak memberi apa pun yang belum diberikan file + registry idempotensi.

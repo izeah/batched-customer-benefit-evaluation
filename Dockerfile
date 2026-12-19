@@ -23,5 +23,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # runs as a non-root user. Small attack surface, which matters for a bank.
 FROM gcr.io/distroless/cc-debian13:nonroot
 COPY --from=build /benefit-evaluator /usr/local/bin/benefit-evaluator
-EXPOSE 8080
+# 8080: API. 8081: worker health/status (internal).
+EXPOSE 8080 8081
+# One image, several roles: `api` (default), `worker`, `migrate`, `healthcheck`.
 ENTRYPOINT ["/usr/local/bin/benefit-evaluator"]
+CMD ["api"]

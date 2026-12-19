@@ -19,8 +19,10 @@ pub enum ConfigError {
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
-    /// Address the HTTP server binds to, e.g. `0.0.0.0:8080`.
+    /// Address the API's HTTP server binds to, e.g. `0.0.0.0:8080`.
     pub http_addr: SocketAddr,
+    /// Address of the worker's small health/status server, e.g. `0.0.0.0:8081`.
+    pub worker_http_addr: SocketAddr,
     pub database: DatabaseConfig,
     pub sftp: SftpConfig,
     pub batch: BatchConfig,
@@ -59,9 +61,17 @@ impl fmt::Debug for SftpConfig {
 
 #[derive(Debug, Clone)]
 pub struct BatchConfig {
-    /// Poll the inbound folder automatically.
+    /// Worker: poll the inbound folder automatically on a schedule.
     pub scheduler_enabled: bool,
+    /// Worker: seconds between scheduled scans.
     pub poll_interval_secs: u64,
+    /// Worker: how often it looks for manual scan requests from the API.
+    pub scan_request_poll_ms: u64,
+    /// API: how long `POST /api/batches/scan?wait=true` waits for the worker.
+    pub scan_wait_timeout_secs: u64,
+    /// A file claim not renewed for this long belongs to a stopped worker and
+    /// can be taken over. The owner renews it every quarter of this.
+    pub claim_lease_secs: u64,
     /// Fail the whole batch if more than this share of rows is invalid.
     pub max_reject_ratio: f64,
     /// Threads used to evaluate customers.
@@ -142,6 +152,7 @@ impl AppConfig {
 
         Ok(Self {
             http_addr: parse("APP_HTTP_ADDR", get("APP_HTTP_ADDR", "0.0.0.0:8080"))?,
+            worker_http_addr: parse("WORKER_HTTP_ADDR", get("WORKER_HTTP_ADDR", "0.0.0.0:8081"))?,
             database: DatabaseConfig {
                 host: get("DB_HOST", "127.0.0.1"),
                 port: parse("DB_PORT", get("DB_PORT", "2881"))?,
@@ -164,6 +175,18 @@ impl AppConfig {
             batch: BatchConfig {
                 scheduler_enabled: parse("SCHEDULER_ENABLED", get("SCHEDULER_ENABLED", "true"))?,
                 poll_interval_secs: parse("POLL_INTERVAL_SECS", get("POLL_INTERVAL_SECS", "30"))?,
+                scan_request_poll_ms: parse(
+                    "SCAN_REQUEST_POLL_MS",
+                    get("SCAN_REQUEST_POLL_MS", "1000"),
+                )?,
+                scan_wait_timeout_secs: parse(
+                    "SCAN_WAIT_TIMEOUT_SECS",
+                    get("SCAN_WAIT_TIMEOUT_SECS", "900"),
+                )?,
+                claim_lease_secs: parse(
+                    "BATCH_CLAIM_LEASE_SECS",
+                    get("BATCH_CLAIM_LEASE_SECS", "120"),
+                )?,
                 max_reject_ratio: parse(
                     "BATCH_MAX_REJECT_RATIO",
                     get("BATCH_MAX_REJECT_RATIO", "0.01"),
@@ -219,6 +242,9 @@ mod tests {
         assert_eq!(cfg.http_addr.port(), 8080);
         assert_eq!(cfg.database.port, 2881);
         assert_eq!(cfg.database.user, "root@test");
+        assert_eq!(cfg.worker_http_addr.port(), 8081);
+        assert_eq!(cfg.batch.claim_lease_secs, 120);
+        assert_eq!(cfg.batch.scan_request_poll_ms, 1000);
     }
 
     #[test]

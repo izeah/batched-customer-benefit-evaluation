@@ -16,11 +16,19 @@
 //! Any failure marks the batch FAILED (with the reason), removes partial
 //! benefit rows and writes a BATCH_FAILED audit event. Nothing is sent to Core
 //! Banking for a failed batch: it is all or nothing.
+//!
+//! This runs in the worker process only (`benefit-evaluator worker`). The claim
+//! in step 2 is a lease that the worker renews while it works, so several
+//! workers can run side by side and a worker that dies mid-batch does not
+//! leave the file stuck: see [`batch_store::claim_file`].
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Instant,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, anyhow};
@@ -53,7 +61,8 @@ pub struct BatchService {
     pool: MySqlPool,
     sftp: Arc<SftpConfig>,
     cfg: Arc<BatchConfig>,
-    /// One scan at a time per instance (scheduler and API share it).
+    /// One scan at a time per worker process (scheduled and requested scans
+    /// share it). Across processes the file claims in the database decide.
     scan_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -246,9 +255,12 @@ impl BatchService {
             });
         }
 
-        // 2. Claim (idempotency).
-        match batch_store::claim_file(&self.pool, &sha256, name, &batch_id).await? {
-            Claim::Claimed => {}
+        // 2. Claim (idempotency + one worker per file).
+        match batch_store::claim_file(&self.pool, &sha256, name, &batch_id, self.lease()).await? {
+            Claim::Claimed { replaced: None } => {}
+            Claim::Claimed {
+                replaced: Some(abandoned),
+            } => self.mark_abandoned(&abandoned, name, &sha256).await?,
             Claim::AlreadyCompleted { batch_id: original } => {
                 remove_local(&local).await;
                 self.archive(sftp, name, "duplicate").await?;
@@ -286,9 +298,25 @@ impl BatchService {
             download_ms,
             ..Default::default()
         };
+        // Keep the lease alive while we work.
+        let lost = Arc::new(AtomicBool::new(false));
+        let heartbeat = tokio::spawn(heartbeat(
+            self.pool.clone(),
+            sha256.clone(),
+            batch_id.clone(),
+            self.lease() / 4,
+            lost.clone(),
+        ));
+        let fence = Fence {
+            pool: &self.pool,
+            sha256: &sha256,
+            batch_id: &batch_id,
+            lost: &lost,
+        };
         let result = self
-            .run_pipeline(sftp, &batch_id, name, &local, period, &mut timings)
+            .run_pipeline(sftp, &fence, name, &local, period, &mut timings)
             .await;
+        heartbeat.abort();
         timings.total_ms = started.elapsed().as_millis();
         remove_local(&local).await;
 
@@ -310,8 +338,24 @@ impl BatchService {
                     },
                 )
                 .await?;
-                batch_store::set_file_status(&mut tx, &sha256, batch_store::STATUS_COMPLETED)
-                    .await?;
+                if !batch_store::finish_claim(
+                    &mut tx,
+                    &sha256,
+                    &batch_id,
+                    batch_store::STATUS_COMPLETED,
+                )
+                .await?
+                {
+                    // Lost the lease after the upload. Nothing is committed;
+                    // the new owner processes the file again.
+                    tx.rollback().await?;
+                    tracing::error!(batch_id, file = name, "claim lost before commit");
+                    return Ok(FileOutcome::Failed {
+                        file: name.into(),
+                        batch_id: Some(batch_id),
+                        error: "claim on the file was lost to another worker before commit".into(),
+                    });
+                }
                 audit_store::append(
                     &mut tx,
                     NewAuditEvent::new(ACTOR, "BATCH_COMPLETED", "batch", &batch_id)
@@ -362,7 +406,13 @@ impl BatchService {
                     &error,
                 )
                 .await?;
-                batch_store::set_file_status(&mut tx, &sha256, batch_store::STATUS_FAILED).await?;
+                let still_owner = batch_store::finish_claim(
+                    &mut tx,
+                    &sha256,
+                    &batch_id,
+                    batch_store::STATUS_FAILED,
+                )
+                .await?;
                 audit_store::append(
                     &mut tx,
                     NewAuditEvent::new(ACTOR, "BATCH_FAILED", "batch", &batch_id)
@@ -376,6 +426,14 @@ impl BatchService {
                 )
                 .await?;
                 tx.commit().await?;
+                if !still_owner {
+                    // Another worker owns the file now; leave it where it is.
+                    return Ok(FileOutcome::Failed {
+                        file: name.into(),
+                        batch_id: Some(batch_id),
+                        error,
+                    });
+                }
                 // Move it out of the way so it is not retried every poll;
                 // re-uploading the file retries it.
                 if let Err(e) = self
@@ -396,12 +454,13 @@ impl BatchService {
     async fn run_pipeline(
         &self,
         sftp: &SftpClient,
-        batch_id: &str,
+        fence: &Fence<'_>,
         name: &str,
         local: &Path,
         period: Period,
         timings: &mut Timings,
     ) -> Result<Summary, Failure> {
+        let batch_id = fence.batch_id;
         // 3. Rules snapshot.
         let active = rule_store::active(&self.pool).await?;
         let rules = RuleSet::compile(active.iter().map(|r| RuleSource {
@@ -493,7 +552,13 @@ impl BatchService {
                 .map_err(fail)?;
         timings.write_output_ms = t.elapsed().as_millis();
 
-        // 7. Upload atomically, then the marker (with checksum) last.
+        // 7. Upload atomically, then the marker (with checksum) last. First make
+        // sure the file is still ours: a worker whose lease ran out must not
+        // send anything to Core Banking.
+        if let Err(e) = fence.check().await {
+            remove_local(&output_local).await;
+            return Err(fail(e));
+        }
         let t = Instant::now();
         let remote_out = format!("{}/{output_name}", self.sftp.outbound_dir);
         let upload = async {
@@ -516,6 +581,37 @@ impl BatchService {
         })
     }
 
+    fn lease(&self) -> Duration {
+        Duration::from_secs(self.cfg.claim_lease_secs.max(4))
+    }
+
+    /// A worker stopped while processing this file (its lease expired and we
+    /// took the file over). Close its batch as FAILED and remove its partial
+    /// benefits, so only our run can complete.
+    async fn mark_abandoned(&self, batch_id: &str, name: &str, sha256: &str) -> anyhow::Result<()> {
+        tracing::warn!(
+            batch_id,
+            file = name,
+            "taking over a file from a stopped worker"
+        );
+        batch_store::delete_benefits(&self.pool, batch_id).await?;
+        let mut tx = self.pool.begin().await?;
+        let reason = format!(
+            "abandoned: the worker stopped mid-run and its claim expired after {}s; file taken over by another run",
+            self.lease().as_secs()
+        );
+        batch_store::abandon(&mut tx, batch_id, &reason).await?;
+        audit_store::append(
+            &mut tx,
+            NewAuditEvent::new(ACTOR, "BATCH_ABANDONED", "batch", batch_id)
+                .batch(batch_id)
+                .details(json!({ "file": name, "file_sha256": sha256, "reason": reason })),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Move a processed inbound file and its marker to the archive folder.
     async fn archive(&self, sftp: &SftpClient, name: &str, suffix: &str) -> anyhow::Result<()> {
         let from = format!("{}/{name}", self.sftp.inbound_dir);
@@ -531,6 +627,52 @@ impl BatchService {
             sftp.rename_replace(&marker, &format!("{to}.done")).await?;
         }
         Ok(())
+    }
+}
+
+/// Proof that this run still owns the file claim.
+struct Fence<'a> {
+    pool: &'a MySqlPool,
+    sha256: &'a str,
+    batch_id: &'a str,
+    lost: &'a AtomicBool,
+}
+
+impl Fence<'_> {
+    async fn check(&self) -> anyhow::Result<()> {
+        if self.lost.load(Ordering::SeqCst)
+            || !batch_store::renew_claim(self.pool, self.sha256, self.batch_id).await?
+        {
+            return Err(anyhow!(
+                "claim on the file was lost to another worker (lease expired); nothing was sent"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Renew the claim every `every` until aborted. A database hiccup is retried
+/// on the next beat; losing the claim is remembered in `lost`.
+async fn heartbeat(
+    pool: MySqlPool,
+    sha256: String,
+    batch_id: String,
+    every: Duration,
+    lost: Arc<AtomicBool>,
+) {
+    let mut ticker = tokio::time::interval(every);
+    ticker.tick().await; // the claim was just written
+    loop {
+        ticker.tick().await;
+        match batch_store::renew_claim(&pool, &sha256, &batch_id).await {
+            Ok(true) => tracing::debug!(batch_id, "claim renewed"),
+            Ok(false) => {
+                tracing::error!(batch_id, "claim lost to another worker");
+                lost.store(true, Ordering::SeqCst);
+                return;
+            }
+            Err(e) => tracing::warn!(batch_id, error = %e, "could not renew claim, will retry"),
+        }
     }
 }
 

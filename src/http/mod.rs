@@ -5,6 +5,9 @@ mod batches;
 mod evaluate;
 mod health;
 mod rules;
+mod worker;
+
+pub use worker::{WorkerState, worker_router};
 
 use axum::{
     Router,
@@ -15,7 +18,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::{error::AppError, state::AppState};
 
-/// Build the full Axum router. Shared by `main` and the integration tests.
+/// Build the API's Axum router. Shared by `main` and the integration tests.
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/rules", get(rules::list).post(rules::create))
@@ -27,6 +30,7 @@ pub fn router(state: AppState) -> Router {
         .route("/evaluate", post(evaluate::preview))
         .route("/batches", get(batches::list))
         .route("/batches/scan", post(batches::scan))
+        .route("/batches/scan-requests/{id}", get(batches::scan_request))
         .route("/batches/{id}", get(batches::get))
         .route("/batches/{id}/rejections", get(batches::rejections))
         .route("/customers/{id}/benefits", get(batches::customer_benefits))

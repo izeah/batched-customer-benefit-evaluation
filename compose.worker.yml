@@ -1,0 +1,63 @@
+# Stack "worker": everything that runs without a request.
+#
+#   worker -> the batch scheduler ("cron", every POLL_INTERVAL_SECS), manual
+#             scan requests queued by the API, the batch pipeline (SFTP in ->
+#             Zen Engine -> SFTP out) and the audit export to Grafana/Loki.
+#             Health/status on :8081 inside the network only (not published,
+#             so `--scale worker=N` never clashes on a port).
+#
+# Needs the "infra" stack. It does not need the "app" stack to be running: it
+# only waits until the database schema is current (the app stack's migrate job
+# does that). Start with:
+#
+#   make up-worker           # or: docker compose -f compose.worker.yml up -d --build
+
+name: worker
+
+networks:
+  default:
+    name: benefit-evaluator
+    external: true                  # created by the infra stack
+
+services:
+  worker:
+    build: .
+    image: benefit-evaluator:local
+    command: ["worker"]
+    environment:
+      DB_HOST: oceanbase
+      DB_PORT: "2881"
+      DB_USER: root@test
+      DB_PASSWORD: ${DB_PASSWORD:-benefit_dev_password}
+      DB_NAME: ${DB_NAME:-benefit_evaluator}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      RUST_LOG: ${RUST_LOG:-info,tower_http=info,sqlx=warn}
+      SFTP_HOST: sftp
+      SFTP_PORT: "2222"
+      SFTP_USER: ${SFTP_USER:-benefit}
+      SFTP_PASSWORD: ${SFTP_PASSWORD:-benefit_dev_password}
+      SFTP_HOST_KEY_FINGERPRINT: ${SFTP_HOST_KEY_FINGERPRINT:-}
+      SCHEDULER_ENABLED: ${SCHEDULER_ENABLED:-true}
+      POLL_INTERVAL_SECS: ${POLL_INTERVAL_SECS:-30}
+      SCAN_REQUEST_POLL_MS: ${SCAN_REQUEST_POLL_MS:-1000}
+      BATCH_CLAIM_LEASE_SECS: ${BATCH_CLAIM_LEASE_SECS:-120}
+      BATCH_MAX_REJECT_RATIO: ${BATCH_MAX_REJECT_RATIO:-0.01}
+      WORK_DIR: /tmp/benefit-evaluator
+      WORKER_HTTP_ADDR: 0.0.0.0:8081
+      # Audit export. Empty LOKI_URL = disabled. Grafana Cloud or the local
+      # Loki from `make up-observability` (LOKI_URL=http://loki:3100).
+      LOKI_URL: ${LOKI_URL:-}
+      LOKI_USER: ${LOKI_USER:-}
+      LOKI_TOKEN: ${LOKI_TOKEN:-}
+      LOKI_ENV_LABEL: ${LOKI_ENV_LABEL:-local}
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/benefit-evaluator", "healthcheck", "http://127.0.0.1:8081/health/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+    # On stop the worker takes no new work and lets a running batch finish.
+    # If it is killed anyway, the file claim expires (BATCH_CLAIM_LEASE_SECS)
+    # and the next scan, on any worker, takes the file over.
+    stop_grace_period: 2m

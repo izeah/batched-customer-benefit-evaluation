@@ -242,6 +242,15 @@ diberikan yang disimpan (sekitar 12% nasabah di data uji), dengan multi-row
   menunggu sampai skema terbaru. Lock migrasi sqlx (`GET_LOCK`) dimatikan karena
   tidak bisa diandalkan di semua engine yang kompatibel MySQL, jadi aturan "hanya
   satu proses yang migrasi" dijamin oleh cara deploy.
+- Di lokal, deployment-nya **tiga project Docker Compose**: `infra` (OceanBase,
+  SFTP, Loki/Grafana opsional; pemilik volume dan pembuat network
+  `benefit-evaluator`), `app` (migrate + API), dan `worker`. App dan worker
+  bergabung ke network itu sebagai external dan memanggil service bersama
+  lewat nama. Jadi `make up-app` / `make down-worker` menyalakan, mematikan,
+  atau me-rebuild satu sisi tanpa menyentuh sisi lain, sama seperti nanti di
+  production keduanya jadi dua rilis terpisah (database-nya managed service).
+  `migrate` ada di stack app karena API yang dirilis duluan; worker tidak pernah
+  migrasi, ia menunggu sampai skema terbaru, jadi urutan start kedua stack bebas.
 - Healthcheck Docker untuk kedua service memanggil binary-nya sendiri
   (`benefit-evaluator healthcheck URL`), karena image distroless tidak punya shell
   atau curl. Keduanya `restart: unless-stopped`; worker diberi waktu 2 menit saat
@@ -268,9 +277,10 @@ exporter. Kode sama, image sama, command berbeda.
 - **Scaling sendiri-sendiri.** API di-scale sesuai trafik request (berapa pun
   replika di belakang load balancer). Worker di-scale sesuai jumlah file. Dulu,
   menambah instance untuk trafik API juga menambah scheduler yang polling SFTP.
-- **Operasional lebih jelas.** `docker compose logs worker` adalah log batch;
-  `docker compose ps` menunjukkan status health masing-masing; masing-masing punya
-  restart policy dan timeout stop sendiri.
+- **Operasional lebih jelas.** Tiap sisi punya stack Compose sendiri:
+  `make logs-worker` adalah log batch, `make down-app` mematikan API sementara
+  worker tetap memproses file (dan sebaliknya); masing-masing punya health
+  check, restart policy, dan timeout stop sendiri.
 
 **Cara API meminta scan sekarang.** API tidak pernah menyentuh SFTP. `POST
 /api/batches/scan` menulis baris `PENDING` di `scan_requests`; worker mengecek
@@ -322,7 +332,7 @@ exporter; kalau ia berhenti, yang lain mengambil alih dalam 30 detik. Statusnya
 /api/audit/export` di API tetap bisa menampilkannya.
 
 **Biayanya.** Satu tabel baru (`scan_requests`), enam kolom di
-`audit_export_cursor`, service `migrate` di compose, endpoint health di worker,
+`audit_export_cursor`, job `migrate`, tiga file Compose (bukan satu), endpoint health di worker,
 dan scan manual sekarang butuh sampai satu interval polling (1 detik) untuk mulai.
 
 ## 6. Kenapa Rust (dibanding Go) untuk workload ini?
@@ -349,7 +359,7 @@ ujung, dan throughput stabil tanpa tuning GC. Biayanya: lebih banyak waktu
 
 - **Vertikal:** evaluasi naik sesuai jumlah core (`EVAL_WORKERS`).
 - **Horizontal:** API dan worker di-scale terpisah
-  (`docker compose up -d --scale worker=3`; port worker tidak di-publish, jadi
+  (`docker compose -f compose.worker.yml up -d --scale worker=3`; port worker tidak di-publish, jadi
   replika tidak bentrok). Supaya beberapa worker bisa mengerjakan satu bulan,
   pecah file bulanan (per rentang customer id) jadi beberapa file; tiap worker
   mengklaim file yang berbeda. Klaim file (lease), antrian permintaan scan, lease
@@ -439,6 +449,11 @@ Lapisan bukti, dari yang paling cepat sampai paling dalam:
   memproses file sekali.
 - **"Dua worker, satu file?"** Satu menang klaim, yang lain melewatinya
   (`in_progress`). Diuji di e2e test dengan dua worker terjadwal.
+- **"Kenapa tiga stack Compose?"** Supaya app dan worker benar-benar dideploy
+  terpisah: mematikan, me-rebuild, atau men-scale satu sisi tidak menyentuh sisi
+  lain. Bagian bersama (database, SFTP) punya stack sendiri, seperti database
+  managed di production. Demo: `make down-app`, worker tetap memproses file
+  berikutnya.
 
 - **"Kenapa tidak pakai message queue?"** Batch bulanan; queue menambah cluster dan
   tidak memberi apa pun yang belum diberikan file + registry idempotensi.

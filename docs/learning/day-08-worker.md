@@ -27,10 +27,42 @@ benefit-evaluator api       -> src/cmd/api.rs      (hanya HTTP, default)
 benefit-evaluator worker    -> src/cmd/worker.rs   (scheduler + scan manual + ekspor audit)
 ```
 
-Di `docker-compose.yml` ketiganya memakai image yang sama
-(`benefit-evaluator:local`), bedanya hanya `command:`. Ini seperti di Go kalau
+Ketiganya memakai image yang sama (`benefit-evaluator:local`), bedanya hanya
+`command:`. Ini seperti di Go kalau
 kamu punya `cmd/api/main.go` dan `cmd/worker/main.go` dalam satu module, hanya
 saja di sini dijadikan subcommand satu binary supaya image-nya cukup satu.
+
+### Tiga stack Docker Compose
+
+Di lokal ada tiga file Compose, masing-masing jadi **project** sendiri:
+
+```text
+compose.infra.yml   name: infra    oceanbase, sftp (+ loki, grafana)   -> membuat network "benefit-evaluator"
+compose.app.yml     name: app      migrate (sekali jalan) + api         -> join network itu (external: true)
+compose.worker.yml  name: worker   worker                               -> join network itu (external: true)
+```
+
+Karena satu network, container di stack app dan worker bisa memanggil
+`oceanbase:2881` dan `sftp:2222` lewat nama, walaupun beda project. Volume
+hanya ada di stack infra, jadi `make down-app` atau `make down-worker` tidak
+menyentuh data.
+
+Di Go analoginya: dua binary yang di-deploy sebagai dua service terpisah,
+memakai database yang sama.
+
+Perintahnya:
+
+```bash
+make up            # up-infra, lalu up-app, lalu up-worker (masing-masing --wait sampai healthy)
+make down-app      # hanya API yang mati; worker tetap memproses file
+make up-app
+make run-app       # di host: migrate + API (terminal 1)
+make run-worker    # di host: worker (terminal 2)
+```
+
+Kenapa `migrate` di stack app? Karena API yang dirilis duluan. Worker tidak
+pernah migrasi; ia hanya menunggu sampai skema terbaru
+(`db::wait_for_schema`), jadi stack worker boleh dinyalakan lebih dulu.
 
 ## 2. Kenapa dipisah (versi singkat)
 
@@ -82,7 +114,7 @@ kalau scheduler di-nonaktifkan.
 
 Scan sendiri dijalankan **di luar** `select!`, jadi sinyal SIGTERM tidak
 memotong batch di tengah jalan. Loop baru keluar setelah scan selesai. Itu
-sebabnya worker di compose diberi `stop_grace_period: 2m`.
+sebabnya worker di `compose.worker.yml` diberi `stop_grace_period: 2m`.
 
 Sinyal shutdown dikirim lewat `tokio::sync::watch` (`src/cmd/worker.rs`).
 Mirip `context.WithCancel` di Go: satu pihak mengirim `true`, semua penerima
@@ -137,10 +169,11 @@ tabel yang sama, karena API tidak lagi bisa membacanya dari memori.
 
 Lock migrasi sqlx dimatikan (tidak bisa diandalkan di semua engine kompatibel
 MySQL). Kalau API dan worker sama-sama migrasi saat start, keduanya bisa balapan.
-Maka: service `migrate` di compose jalan sekali, lalu exit 0. `app` dan `worker`
-punya `depends_on: migrate: condition: service_completed_successfully`, dan di
-dalam kode keduanya hanya **menunggu** sampai semua migrasi tercatat di
-`_sqlx_migrations`.
+Maka: service `migrate` di stack app jalan sekali, lalu exit 0. `api` punya
+`depends_on: migrate: condition: service_completed_successfully`. Worker ada di
+stack lain, jadi `depends_on` tidak bisa menyeberang project; karena itu di
+dalam kode API dan worker sama-sama hanya **menunggu** sampai semua migrasi
+tercatat di `_sqlx_migrations`.
 
 ## 8. Healthcheck tanpa shell
 
@@ -155,22 +188,16 @@ test: ["CMD", "/usr/local/bin/benefit-evaluator", "healthcheck", "http://127.0.0
 
 ## 9. Cara melihatnya sendiri
 
+Langkah lengkap untuk presentasi, dengan output yang diharapkan:
+[DEMO-RUNBOOK.id.md](../DEMO-RUNBOOK.id.md). Versi singkat:
+
 ```bash
 make up
-make ps              # migrate Exited (0), app healthy, worker healthy
+docker compose ls    # app, infra, worker
+make ps              # app-migrate-1 Exited (0), app-api-1 healthy, worker-worker-1 healthy
 make logs-worker     # tiap 30 detik: "scan finished" trigger=Schedule
-make demo-data       # taruh file; tunggu <= 30 detik, atau:
-make scan            # API -> scan_requests -> worker -> laporan
-make worker-status   # halaman /status internal worker
-docker compose logs app | grep "scan finished"   # kosong: API tidak pernah scan
-```
-
-Coba juga matikan worker di tengah batch besar:
-
-```bash
-CUSTOMERS=1000000 make loadtest &   # batch besar
-sleep 5 && docker compose kill worker && docker compose up -d worker
-# ~2 menit kemudian: batch lama FAILED "abandoned", batch baru COMPLETED
+make demo-data && make scan && make verify
+docker compose -f compose.app.yml logs api | grep "scan finished"   # kosong: API tidak pernah scan
 ```
 
 ## Latihan
@@ -178,7 +205,7 @@ sleep 5 && docker compose kill worker && docker compose up -d worker
 1. Tambahkan mode `benefit-evaluator worker --once`: satu scan lalu exit (cocok
    untuk Kubernetes CronJob). Petunjuk: panggil `BatchService::scan()` langsung
    dari `src/cmd/worker.rs`, tanpa loop.
-2. Jalankan `docker compose up -d --scale worker=2`, taruh satu file, lalu lihat
+2. Jalankan `docker compose -f compose.worker.yml up -d --scale worker=2`, taruh satu file, lalu lihat
    di log kedua worker: siapa yang dapat `completed` dan siapa yang dapat
    `in_progress`?
 3. Turunkan `BATCH_CLAIM_LEASE_SECS` ke 20 di `.env`, lalu ulangi percobaan

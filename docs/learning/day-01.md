@@ -207,7 +207,7 @@ dan tempel JSON dari `tests/zen_smoke.rs` untuk melihat tabelnya secara visual.
 Sama seperti multi-stage Go ke `scratch`, bedanya binary Rust kita butuh glibc, jadi
 pakai `distroless/cc`.
 
-`docker-compose.yml`:
+`docker-compose.yml` (sejak hari 8 dipecah jadi `compose.infra.yml`, `compose.app.yml`, `compose.worker.yml`; lihat [day-08-worker.md](day-08-worker.md)):
 
 - `oceanbase`: mode `mini` (~6 GB RAM). `healthcheck` baru lulus setelah boot selesai
   dan password tenant sudah di-set, jadi `app` (`depends_on: condition: service_healthy`)

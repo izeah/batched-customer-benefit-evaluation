@@ -242,6 +242,16 @@ multi-row `INSERT`s of 1,000 rows.
   migration lock (`GET_LOCK`) is switched off because it is not dependable
   across MySQL-compatible engines, so "exactly one process migrates" is
   enforced by the deployment instead.
+- Locally the deployment is **three Docker Compose projects**: `infra`
+  (OceanBase, SFTP, optional Loki/Grafana; owns the volumes and creates the
+  `benefit-evaluator` network), `app` (migrate + API) and `worker`. App and
+  worker join the network as external and reach the shared services by name.
+  So `make up-app` / `make down-worker` start, stop or rebuild one side
+  without touching the other, the same way they would be deployed as two
+  separate releases in production (with the database as a managed service).
+  `migrate` sits in the app stack because the API ships first; the worker never
+  migrates, it waits until the schema is current, so the two stacks can start
+  in any order.
 - Docker healthchecks for both long-running services call the binary itself
   (`benefit-evaluator healthcheck URL`), because the distroless image has no
   shell or curl. Both restart `unless-stopped`; the worker gets a 2-minute
@@ -268,8 +278,9 @@ Same code, same image, different command.
 - **Independent scaling.** The API scales with request traffic (any number of
   replicas behind a load balancer). The worker scales with files. Scaling the
   old single process for API traffic also multiplied schedulers polling SFTP.
-- **Clear operations.** `docker compose logs worker` is the batch log;
-  `docker compose ps` shows the two health states separately; each has its own
+- **Clear operations.** Each side is its own Compose stack: `make logs-worker`
+  is the batch log, `make down-app` stops the API while the worker keeps
+  processing files (and the other way round); each has its own health check,
   restart policy and stop timeout.
 
 **How the API asks for a scan now.** The API never touches SFTP. `POST
@@ -321,7 +332,7 @@ success, last error) is stored next to the cursor so `GET /api/audit/export`
 on the API can still report it.
 
 **What it cost.** One new table (`scan_requests`), six columns on
-`audit_export_cursor`, a `migrate` service in compose, a health endpoint on the
+`audit_export_cursor`, a `migrate` job, three Compose files instead of one, a health endpoint on the
 worker, and manual scans now take up to one poll interval (1 s) to start.
 
 ## 6. Why Rust (compared with Go) for this workload?
@@ -348,7 +359,7 @@ compiler and longer builds.
 
 - **Vertical:** evaluation scales with cores (`EVAL_WORKERS`).
 - **Horizontal:** the API and the worker scale separately
-  (`docker compose up -d --scale worker=3`; the worker's port is not published,
+  (`docker compose -f compose.worker.yml up -d --scale worker=3`; the worker's port is not published,
   so replicas do not clash). To use several workers on one month, split the
   monthly file (by customer-id range) into several files; each worker claims
   different files. The file claim (lease), the scan request queue, the export
@@ -441,6 +452,11 @@ Layers of evidence, from fastest to deepest:
   closes the dead batch as abandoned and processes the file once.
 - **"Two workers, one file?"** One wins the claim, the other skips it
   (`in_progress`). Tested in the e2e test with two scheduled workers.
+- **"Why three Compose stacks?"** So the app and the worker really are deployed
+  separately: stopping, rebuilding or scaling one never touches the other. The
+  shared pieces (database, SFTP) live in their own stack, as a managed database
+  would in production. Demo: `make down-app`, the worker still processes the
+  next file.
 
 - **"Why not a message queue?"** Monthly batch; a queue adds a cluster and
   gives nothing a file + idempotency registry does not already give.

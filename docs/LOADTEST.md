@@ -16,7 +16,7 @@ load test fails if the evaluator's output differs.
 ## How to reproduce
 
 ```bash
-make up                                     # or: make db && make run
+make up                                     # or: make up-infra, then make run-app + make run-worker
 scripts/loadtest.sh                         # 200k customers (~1.1M rows) + 30 s API test
 CUSTOMERS=1000000 scripts/loadtest.sh       # 1M customers (~5.5M rows)
 ```
@@ -73,7 +73,8 @@ customers from **2,265 ms to 1,631 ms (-28%)**, total batch from 4.45 s to 3.30 
 ## Run 2: GitHub Actions with real OceanBase (11 Dec 2026)
 
 The `integration` job in `.github/workflows/ci.yml` runs the same script against
-the real stack from `docker-compose.yml`. Every CI run repeats this; the numbers
+the real stack from `docker-compose.yml` (since 19 Dec: the `infra`, `app` and
+`worker` Compose stacks). Every CI run repeats this; the numbers
 are in the job summary and the `loadtest-results` artifact.
 Recorded run: [48802238054](https://github.com/izeah/batched-customer-benefit-evaluation/actions/runs/48802238054) (commit `7f83bc8`).
 
@@ -141,6 +142,11 @@ one worker exported (18 events in the database, 18 lines in Loki).
 The batch is slower than run 2 because OceanBase, the worker and the load all
 share 4 vCPUs here, and OceanBase mini mode is capped; persisting 93k benefits
 took 7 s of the 21.7 s.
+
+**Three separate stacks, same machine (19 Dec, later run).** After the split
+into the `infra`, `app` and `worker` Compose projects, `make loadtest` gave:
+200k customers / 1,106,573 rows in **3.09 s** (358k rows/s), output exactly as
+expected; API **23,965 TPS**, p99 6.87 ms, 100% success (`oha`, 20 s, c=64).
 
 ## How to read these numbers in an interview
 

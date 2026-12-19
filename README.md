@@ -14,7 +14,7 @@ audit trail in OceanBase that is also shipped to Grafana Cloud.
 | File transfer | SFTP (OpenSSH server container, pure-Rust client `russh`) |
 | Audit trail | Append-only, hash-chained table in OceanBase + export to Grafana Cloud Logs (Loki) |
 | Processes | One image, two long-running roles: **API** (`api`) and **worker** (`worker`: scheduler, batches, audit export), plus a one-shot `migrate` job |
-| Deployment | Docker Compose; multi-arch images (amd64 and Apple Silicon arm64); distroless runtime |
+| Deployment | Three Docker Compose stacks: `infra` (OceanBase, SFTP), `app` (migrate + API), `worker`; multi-arch images (amd64 and Apple Silicon arm64); distroless runtime |
 
 **Measured** (conditions in [docs/LOADTEST.md](docs/LOADTEST.md); every run
 checks the output is exactly right):
@@ -107,11 +107,29 @@ flowchart LR
     EXP -- Loki push API --> GC
 ```
 
-| Process | Command | Does | Scales |
-|---|---|---|---|
-| `migrate` | `benefit-evaluator migrate` | Applies migrations, seeds the two programmes, exits 0 | Exactly one run per deploy |
-| `app` | `benefit-evaluator api` | HTTP API on 8080. No timers, no SFTP, no batch work | Any number of replicas behind a load balancer |
-| `worker` | `benefit-evaluator worker` | Scheduled scans, manual scan requests, batch pipeline, audit export; health/status on 8081 (internal) | Several replicas are safe: file claims and the export use leases in the database |
+| Process | Command | Compose stack | Does | Scales |
+|---|---|---|---|---|
+| `migrate` | `benefit-evaluator migrate` | `app` | Applies migrations, seeds the two programmes, exits 0 | Exactly one run per deploy |
+| `api` | `benefit-evaluator api` | `app` | HTTP API on 8080. No timers, no SFTP, no batch work | Any number of replicas behind a load balancer |
+| `worker` | `benefit-evaluator worker` | `worker` | Scheduled scans, manual scan requests, batch pipeline, audit export; health/status on 8081 (internal) | Several replicas are safe: file claims and the export use leases in the database |
+| OceanBase, SFTP (+ Loki, Grafana) | images | `infra` | Shared by both stacks | – |
+
+Locally the three are separate Docker Compose projects
+(`compose.infra.yml`, `compose.app.yml`, `compose.worker.yml`), so the app and
+the worker are started, stopped, rebuilt and scaled on their own. They meet on
+one Docker network, `benefit-evaluator`, which the infra stack creates and the
+other two join, and reach the shared services by name (`oceanbase:2881`,
+`sftp:2222`, `loki:3100`). Only the infra stack has volumes.
+
+```text
+ infra stack                 app stack                   worker stack
+ ┌─────────────────────┐     ┌──────────────────────┐    ┌─────────────────────┐
+ │ oceanbase   :2881   │◄────┤ migrate (one-shot)   │    │ worker              │
+ │ sftp        :2222   │◄────┤ api          :8080   │    │  scheduler (30 s)   │
+ │ loki/grafana (opt.) │◄─────────────────────────────────┤  batches, export    │
+ └─────────────────────┘     └──────────────────────┘    └─────────────────────┘
+        └──────────────── docker network "benefit-evaluator" ───────────────┘
+```
 
 Why the split, and how two workers never process the same file:
 [DESIGN-NOTES §5.10](docs/DESIGN-NOTES.md#510-api-and-worker-as-separate-processes).
@@ -266,38 +284,57 @@ cd batched-customer-benefit-evaluation
 cp .env.example .env      # local-only settings, git-ignored
 ```
 
-### 3. Start the stack
+### 3. Start the three stacks
 
 ```bash
-make up          # = docker compose up -d --build
-make ps          # wait until oceanbase, app and worker are "healthy"
-                 # (OceanBase needs 2-5 minutes on first boot; migrate shows "Exited (0)")
+make up          # = make up-infra, then make up-app, then make up-worker
+                 #   each waits until its containers are healthy
+                 #   (OceanBase needs 2-5 minutes on first boot)
+docker compose ls
+# NAME     STATUS        CONFIG FILES
+# app      running(1)    .../compose.app.yml
+# infra    running(2)    .../compose.infra.yml
+# worker   running(1)    .../compose.worker.yml
+make ps          # infra-oceanbase-1, infra-sftp-1, app-api-1, worker-worker-1 healthy;
+                 # app-migrate-1 "Exited (0)": it only runs once
 curl -s localhost:8080/health/ready
 # {"status":"ready","database":"up"}
 ```
 
-You should see five containers: `oceanbase`, `sftp`, `migrate` (exited 0, it
-only runs once), `app` (the API, healthy) and `worker` (healthy).
+Each stack on its own:
+
+| Command | Starts / stops |
+|---|---|
+| `make up-infra` / `make down` | OceanBase + SFTP (start this first; it creates the shared network) |
+| `make up-app` / `make down-app` | migrate (one-shot) + API |
+| `make up-worker` / `make down-worker` | the worker |
+| `make up-observability` | all three + local Loki and Grafana |
+| `make reset` | stops everything and deletes all data |
 
 ```bash
 make logs-worker   # the scheduler: one "scan finished" line every 30 s
+make logs-app      # the API (and the migrate job)
 make worker-status # what the worker is doing right now (its internal /status page)
 ```
 
-`make` lists every shortcut (`make logs`, `make sql`, `make down`, `make reset`, ...).
+`make` lists every shortcut.
 
 ### Running on the host (faster edit-compile loop)
 
 ```bash
-make db          # only OceanBase + SFTP in Docker
-make migrate     # cargo run -- migrate (schema + default rules)
-make run         # terminal 1: the API (reads .env; DB at 127.0.0.1:2881)
+make up-infra    # only OceanBase + SFTP in Docker
+make run-app     # terminal 1: migrate, then the API (reads .env; DB at 127.0.0.1:2881)
 make run-worker  # terminal 2: the worker (SFTP at 127.0.0.1:2222, status on :8081)
 ```
 
 ## Demo
 
-Everything below runs against the local stack (`make up`). The SFTP folders are
+**Presenting it live?** Follow [docs/DEMO-RUNBOOK.id.md](docs/DEMO-RUNBOOK.id.md)
+(Bahasa Indonesia): every step from a clean machine to the load test, with the
+output to expect, including stopping the app stack while the worker keeps
+processing, and killing a worker mid-batch.
+
+Everything below runs against the local stacks (`make up`). The SFTP folders are
 mounted on your Mac at `./data/sftp/{inbound,outbound,archive}`, so you can open
 them in Finder.
 
@@ -335,6 +372,8 @@ the API returns the report. `make logs-worker` shows the worker doing it.
 make scan
 # {"files":[{"outcome":"completed","file":"customer_events_202612.csv","batch_id":"01a2...","benefits_granted":1216}]}
 curl -s localhost:8080/api/batches | jq '.[0] | {status, rows_read, rows_rejected, customers_evaluated, benefits_granted, timings, customers_per_second}'
+make verify      # compares the batch, the outbound file and its checksum with expected.json
+# RESULT: matches the expected output exactly
 ```
 
 **5. See the output for Core Banking**
@@ -439,7 +478,7 @@ issues or commits; it only goes into your local `.env`.
 7. Restart the worker (the exporter runs there) and check it:
 
    ```bash
-   docker compose up -d worker
+   make up-worker
    curl -s localhost:8080/api/audit/export
    # {"enabled":true,"last_exported_id":12,"last_error":null,...}
    ```
@@ -457,7 +496,7 @@ the policy lacks the `logs:write` scope. Grafana docs:
 
 ```bash
 echo 'LOKI_URL=http://loki:3100' >> .env
-make up-observability        # oceanbase + sftp + migrate + app + worker + loki + grafana
+make up-observability        # infra (+ loki + grafana), app and worker stacks
 open http://localhost:3000   # Grafana, Loki data source pre-configured; Explore -> {app="benefit-evaluator"}
 ```
 
@@ -466,7 +505,7 @@ open http://localhost:3000   # Grafana, Loki data source pre-configured; Explore
 ```bash
 make test        # unit + HTTP tests (no Docker needed)
 make check       # what CI runs: fmt check, clippy -D warnings, tests
-make db && make e2e        # end-to-end test against OceanBase + SFTP
+make up-infra && make e2e  # end-to-end test against OceanBase + SFTP
 make up && make loadtest   # batch (200k customers) + 30 s API load test
 CUSTOMERS=1000000 make loadtest
 ```
@@ -505,10 +544,13 @@ CUSTOMERS=1000000 make loadtest
 ├── migrations/              # SQL schema
 ├── tests/                   # health (HTTP), zen_smoke, e2e
 ├── scripts/loadtest.sh      # batch + API load test with correctness check
-├── docs/                    # DESIGN-NOTES (EN/ID), LOADTEST, learning notes (ID)
+├── scripts/verify-batch.sh  # `make verify`: newest batch vs the generator's expected result
+├── docs/                    # DESIGN-NOTES (EN/ID), DEMO-RUNBOOK (ID), LOADTEST, learning notes (ID)
 ├── docker/                  # Grafana provisioning for the local observability profile
 ├── Dockerfile               # multi-stage build -> distroless non-root runtime
-├── docker-compose.yml       # oceanbase + sftp + migrate + app + worker (+ loki + grafana profile)
+├── compose.infra.yml        # stack "infra": oceanbase + sftp (+ loki + grafana profile), creates the network
+├── compose.app.yml          # stack "app": migrate (one-shot) + api
+├── compose.worker.yml       # stack "worker": worker
 └── Makefile                 # shortcuts
 ```
 
@@ -553,23 +595,24 @@ Planned as seven working days of 4 to 6 hours, plus one buffer day.
 | 5 | Wed 16 Dec | Parallel evaluation, outbound file, batch API | ✅ Done |
 | 6 | Thu 17 Dec | Audit trail (hash-chained table + Grafana Cloud), end-to-end test | ✅ Done |
 | 7 | Fri 18 Dec | Data generator, load test, documentation, demo | ✅ Done |
-| – | Sat 19 Dec | Buffer: split the scheduler into its own worker process (API + worker + migrate job) | ✅ Done |
+| – | Sat 19 Dec | Buffer: split the scheduler into its own worker process (API + worker + migrate job); three Compose stacks (infra, app, worker); demo runbook | ✅ Done |
 
 ## Troubleshooting
 
 | Symptom | Fix |
 |---|---|
-| `oceanbase` stays `starting` | First boot takes 2 to 5 minutes; `docker compose logs -f oceanbase` until `boot success!`. |
+| `oceanbase` stays `starting` | First boot takes 2 to 5 minutes; `make logs-infra` until `boot success!`. |
 | `oceanbase` exits / `boot failed!` | Not enough memory. Raise the OrbStack memory limit to 8 GB or more, then `make reset && make up`. |
 | `/health/ready` returns 503 | OceanBase still booting or unreachable; check `make ps`. |
-| `app` / `worker` stay `created`, never start | They wait for `migrate` to exit 0. `docker compose logs migrate` shows why it failed. |
+| `make up-app` / `make up-worker`: `network benefit-evaluator declared as external, but could not be found` | Start the infra stack first: `make up-infra`. |
+| `api` never starts, `app-migrate-1` exited non-zero | `docker compose -f compose.app.yml logs migrate` shows why. The worker also waits (up to 10 min) for the schema. |
 | `scan?wait=true` returns 202 instead of the report | The worker is not running or still busy. `make ps`, `make logs-worker`; the `status_url` in the answer shows the request. |
 | A batch shows `FAILED` with "abandoned" | A worker stopped mid-batch; another worker took the file over after the lease and processed it. Look for the newer batch of the same file. |
 | A file stays in `data/sftp/inbound` | It needs a `<name>.done` marker next to it. `make scan` shows the reason (`"outcome":"waiting"`); `"in_progress"` means another worker holds its claim. |
 | Batch `FAILED` | `GET /api/batches/{id}` shows `error`; `.../rejections` lists bad rows. Fix the file and upload it again to retry. |
 | `/api/audit/export` shows `HTTP 401/403` | Wrong Loki User/token, or the token lacks `logs:write` (see Grafana section). |
 | `429 Too Many Requests` pulling images | Docker Hub's anonymous pull limit. `docker login`, or wait. |
-| Ports 2881, 2222, 8080, 3000, 3100 in use | Stop the other process or change the left side of the port mapping in `docker-compose.yml`. |
+| Ports 2881, 2222, 8080, 3000, 3100 in use | Stop the other process or change the left side of the port mapping in the `compose.*.yml` file. |
 
 ## License
 

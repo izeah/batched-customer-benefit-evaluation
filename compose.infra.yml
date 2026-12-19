@@ -1,0 +1,101 @@
+# Stack "infra": what the app and worker stacks share, started first.
+#
+#   oceanbase -> business rules, batches, scan requests, audit trail (MySQL mode, "mini")
+#   sftp      -> stands in for both FTP endpoints in the brief:
+#                files/inbound  = monthly customer data from the Customer Data system
+#                files/outbound = customer benefits picked up by Core Banking
+#                files/archive  = processed inbound files
+#   loki + grafana (profile "observability") -> local audit trail viewer
+#
+# The three stacks (infra, app, worker) are separate Compose projects joined by
+# one Docker network, "benefit-evaluator". This stack creates it; app and worker
+# join it as an external network and reach these services by name
+# (oceanbase:2881, sftp:2222, loki:3100).
+#
+#   make up-infra            # or: docker compose -f compose.infra.yml up -d --wait
+#
+# All images are multi-arch (amd64 + arm64), so they run natively on Apple
+# Silicon with OrbStack or Docker Desktop.
+
+name: infra
+
+networks:
+  default:
+    name: benefit-evaluator
+
+services:
+  oceanbase:
+    image: oceanbase/oceanbase-ce:4.4.2-lts
+    environment:
+      MODE: mini                     # smallest footprint (~6 GB memory limit)
+      OB_TENANT_NAME: test           # MySQL-mode tenant -> user "root@test"
+      OB_TENANT_PASSWORD: ${DB_PASSWORD:-benefit_dev_password}
+      OB_DATABASE: ${DB_NAME:-benefit_evaluator}
+    ports:
+      - "2881:2881"
+    volumes:
+      - oceanbase-data:/root/ob
+      - oceanbase-obd:/root/.obd/cluster
+    healthcheck:
+      # Healthy only once bootstrap finished AND the tenant password is set,
+      # which is the very last step of the image's boot script.
+      test: ["CMD-SHELL", "obclient -h127.0.0.1 -P2881 -uroot@test -p\"$$OB_TENANT_PASSWORD\" -D\"$$OB_DATABASE\" -e 'SELECT 1'"]
+      interval: 10s
+      timeout: 5s
+      retries: 60
+      start_period: 120s            # first boot takes 2-5 minutes
+    restart: unless-stopped
+
+  sftp:
+    image: linuxserver/openssh-server:10.3_p1-r2-ls246
+    environment:
+      PUID: "1000"
+      PGID: "1000"
+      TZ: Asia/Jakarta
+      USER_NAME: ${SFTP_USER:-benefit}
+      USER_PASSWORD: ${SFTP_PASSWORD:-benefit_dev_password}
+      PASSWORD_ACCESS: "true"
+    ports:
+      - "2222:2222"
+    volumes:
+      - sftp-config:/config
+      # One bind mount for all three folders: an SFTP rename (inbound ->
+      # archive) cannot cross mount points, so they must share one.
+      - ./data/sftp:/config/files
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 2222 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  # ---- Optional local observability (make up-observability) ----
+  # A local Loki + Grafana to see the audit trail without a Grafana Cloud
+  # account. Point the worker at it with LOKI_URL=http://loki:3100 in .env.
+  loki:
+    image: grafana/loki:3.7.11
+    profiles: ["observability"]
+    command: -config.file=/etc/loki/local-config.yaml
+    ports:
+      - "3100:3100"
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:13.3.3
+    profiles: ["observability"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+    volumes:
+      - ./docker/grafana/provisioning:/etc/grafana/provisioning:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      - loki
+    restart: unless-stopped
+
+volumes:
+  oceanbase-data:
+  oceanbase-obd:
+  sftp-config:

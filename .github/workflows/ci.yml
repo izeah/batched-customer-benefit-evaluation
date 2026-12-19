@@ -26,7 +26,7 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
 
-  # Real OceanBase + SFTP + Loki, the containerised API + worker, the end-to-end test
+  # Real OceanBase + SFTP + Loki (infra stack), the app and worker stacks, the end-to-end test
   # and the load test, all from docker-compose.yml.
   integration:
     name: e2e + load test on OceanBase
@@ -44,11 +44,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Start OceanBase, SFTP, Loki
+      - name: Start the infra stack (OceanBase, SFTP, Loki)
         run: |
           mkdir -p data/sftp/inbound data/sftp/outbound data/sftp/archive
           chmod -R 777 data
-          docker compose --profile observability up -d oceanbase sftp loki
+          docker compose -f compose.infra.yml --profile observability up -d oceanbase sftp loki
 
       - name: Build test binaries while OceanBase boots
         run: cargo build --release --locked --all-targets
@@ -56,10 +56,10 @@ jobs:
       - name: Wait for OceanBase
         run: |
           for i in $(seq 1 90); do
-            state=$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q oceanbase)")
+            state=$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose -f compose.infra.yml ps -q oceanbase)")
             echo "oceanbase: $state"; [ "$state" = healthy ] && exit 0; sleep 10
           done
-          docker compose logs oceanbase | tail -50; exit 1
+          docker compose -f compose.infra.yml logs oceanbase | tail -50; exit 1
 
       - name: End-to-end test (OceanBase + SFTP)
         env:
@@ -72,24 +72,24 @@ jobs:
           SFTP_USER: benefit
         run: cargo test --release --locked --test e2e -- --nocapture
 
-      - name: Start migrate, API and worker containers
+      - name: Start the app stack and the worker stack (separate Compose projects)
         run: |
-          docker compose up -d --build migrate app worker
-          for i in $(seq 1 60); do
-            app=$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q app)" 2>/dev/null || echo none)
-            worker=$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q worker)" 2>/dev/null || echo none)
-            echo "app: $app, worker: $worker"
-            [ "$app" = healthy ] && [ "$worker" = healthy ] && break; sleep 5
-          done
-          [ "$app" = healthy ] && [ "$worker" = healthy ] || { docker compose logs migrate app worker | tail -80; exit 1; }
-          docker compose ps
+          make up-app up-worker || {
+            docker compose -f compose.app.yml logs | tail -80
+            docker compose -f compose.worker.yml logs | tail -80
+            exit 1
+          }
+          make ps
           # migrate is a one-shot job: it must have exited 0.
-          [ "$(docker inspect -f '{{.State.ExitCode}}' "$(docker compose ps -aq migrate)")" = 0 ]
+          [ "$(docker inspect -f '{{.State.ExitCode}}' "$(docker compose -f compose.app.yml ps -aq migrate)")" = 0 ]
+          # Two Compose projects named app and worker.
+          docker compose ls
+          docker compose ls --format json | python3 -c "import json,sys; n={p['Name'] for p in json.load(sys.stdin)}; assert {'infra','app','worker'} <= n, n"
           # The scheduled scan runs in the worker, never in the API.
           sleep 3
-          docker compose logs worker | grep '"scan finished"' | head -3
-          docker compose logs worker | grep -q '"scan finished"'
-          if docker compose logs app | grep -q '"scan finished"'; then
+          docker compose -f compose.worker.yml logs worker | grep '"scan finished"' | head -3
+          docker compose -f compose.worker.yml logs worker | grep -q '"scan finished"'
+          if docker compose -f compose.app.yml logs api | grep -q '"scan finished"'; then
             echo "the API must not run scans"; exit 1
           fi
 
@@ -136,4 +136,7 @@ jobs:
 
       - name: Service logs on failure
         if: failure()
-        run: docker compose logs --tail 200 migrate app worker oceanbase sftp
+        run: |
+          docker compose -f compose.app.yml logs --tail 200
+          docker compose -f compose.worker.yml logs --tail 200
+          docker compose -f compose.infra.yml logs --tail 200

@@ -1,0 +1,63 @@
+# Stack "app": the HTTP API and the one-shot schema job.
+#
+#   migrate -> applies migrations, seeds the two programmes, exits 0
+#   api     -> HTTP API on :8080 (rules, dry-run, batches, audit). No timers,
+#              no SFTP: manual scans are queued for the worker in the database.
+#
+# Needs the "infra" stack (make up-infra). Start with:
+#
+#   make up-app              # or: docker compose -f compose.app.yml up -d --build
+#
+# This stack and the "worker" stack share nothing but the database: they can
+# be started, stopped, rebuilt and scaled separately.
+
+name: app
+
+networks:
+  default:
+    name: benefit-evaluator
+    external: true                  # created by the infra stack
+
+x-db-env: &db-env
+  DB_HOST: oceanbase
+  DB_PORT: "2881"
+  DB_USER: root@test
+  DB_PASSWORD: ${DB_PASSWORD:-benefit_dev_password}
+  DB_NAME: ${DB_NAME:-benefit_evaluator}
+  LOG_FORMAT: ${LOG_FORMAT:-json}
+  RUST_LOG: ${RUST_LOG:-info,tower_http=info,sqlx=warn}
+
+services:
+  # One-shot: brings the schema up to date, seeds the default rules, exits 0.
+  # It lives in this stack because the API is deployed first; the worker only
+  # waits until the schema is current (it never migrates itself).
+  migrate:
+    build: .
+    image: benefit-evaluator:local
+    command: ["migrate"]
+    environment:
+      <<: *db-env
+    restart: "no"
+
+  api:
+    build: .
+    image: benefit-evaluator:local
+    command: ["api"]
+    environment:
+      <<: *db-env
+      APP_HTTP_ADDR: 0.0.0.0:8080
+      # How long POST /api/batches/scan?wait=true waits for the worker.
+      SCAN_WAIT_TIMEOUT_SECS: ${SCAN_WAIT_TIMEOUT_SECS:-900}
+    ports:
+      - "8080:8080"
+    healthcheck:
+      # Distroless image: no shell or curl, so the binary probes itself.
+      test: ["CMD", "/usr/local/bin/benefit-evaluator", "healthcheck", "http://127.0.0.1:8080/health/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully

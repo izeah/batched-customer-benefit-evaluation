@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use axum::{Json, extract::State, http::StatusCode};
 use serde::Serialize;
+use sqlx::MySqlPool;
 
 use crate::{infra::db, state::AppState};
 
@@ -25,7 +26,12 @@ pub async fn live() -> Json<HealthResponse> {
 }
 
 pub async fn ready(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
-    let ping = tokio::time::timeout(Duration::from_secs(2), db::ping(&state.db)).await;
+    readiness(&state.db).await
+}
+
+/// Shared by the API and the worker: ready when the database answers.
+pub async fn readiness(pool: &MySqlPool) -> (StatusCode, Json<HealthResponse>) {
+    let ping = tokio::time::timeout(Duration::from_secs(2), db::ping(pool)).await;
 
     match ping {
         Ok(Ok(())) => (

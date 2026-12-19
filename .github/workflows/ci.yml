@@ -26,7 +26,7 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
 
-  # Real OceanBase + SFTP + Loki, the containerised app, the end-to-end test
+  # Real OceanBase + SFTP + Loki, the containerised API + worker, the end-to-end test
   # and the load test, all from docker-compose.yml.
   integration:
     name: e2e + load test on OceanBase
@@ -72,13 +72,26 @@ jobs:
           SFTP_USER: benefit
         run: cargo test --release --locked --test e2e -- --nocapture
 
-      - name: Start the app container
+      - name: Start migrate, API and worker containers
         run: |
-          docker compose up -d --build app
+          docker compose up -d --build migrate app worker
           for i in $(seq 1 60); do
-            curl -fsS localhost:8080/health/ready && exit 0; sleep 5
+            app=$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q app)" 2>/dev/null || echo none)
+            worker=$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q worker)" 2>/dev/null || echo none)
+            echo "app: $app, worker: $worker"
+            [ "$app" = healthy ] && [ "$worker" = healthy ] && break; sleep 5
           done
-          docker compose logs app | tail -50; exit 1
+          [ "$app" = healthy ] && [ "$worker" = healthy ] || { docker compose logs migrate app worker | tail -80; exit 1; }
+          docker compose ps
+          # migrate is a one-shot job: it must have exited 0.
+          [ "$(docker inspect -f '{{.State.ExitCode}}' "$(docker compose ps -aq migrate)")" = 0 ]
+          # The scheduled scan runs in the worker, never in the API.
+          sleep 3
+          docker compose logs worker | grep '"scan finished"' | head -3
+          docker compose logs worker | grep -q '"scan finished"'
+          if docker compose logs app | grep -q '"scan finished"'; then
+            echo "the API must not run scans"; exit 1
+          fi
 
       - name: Load test
         run: |
@@ -123,4 +136,4 @@ jobs:
 
       - name: Service logs on failure
         if: failure()
-        run: docker compose logs --tail 200 app oceanbase sftp
+        run: docker compose logs --tail 200 migrate app worker oceanbase sftp

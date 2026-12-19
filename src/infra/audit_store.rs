@@ -186,3 +186,91 @@ pub async fn set_export_cursor(
     .await?;
     Ok(())
 }
+
+/// Export status as the worker last recorded it (read by the API).
+#[derive(Debug, Clone, Default, sqlx::FromRow)]
+pub struct ExportStatusRow {
+    pub last_id: i64,
+    pub target: Option<String>,
+    pub last_success_at: Option<chrono::DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub last_error_at: Option<chrono::DateTime<Utc>>,
+}
+
+pub async fn export_status(
+    pool: &MySqlPool,
+    sink: &str,
+) -> Result<Option<ExportStatusRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT last_id, target, last_success_at, last_error, last_error_at
+         FROM audit_export_cursor WHERE sink = ?",
+    )
+    .bind(sink)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Worker start-up: record where this sink exports to (`None` = disabled).
+pub async fn set_export_target(
+    pool: &MySqlPool,
+    sink: &str,
+    target: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO audit_export_cursor (sink, last_id, updated_at, target) VALUES (?, 0, ?, ?)
+         ON DUPLICATE KEY UPDATE target = VALUES(target)",
+    )
+    .bind(sink)
+    .bind(Utc::now())
+    .bind(target)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn record_export_result(
+    pool: &MySqlPool,
+    sink: &str,
+    error: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let now = Utc::now();
+    let query = match error {
+        None => sqlx::query("UPDATE audit_export_cursor SET last_success_at = ? WHERE sink = ?")
+            .bind(now)
+            .bind(sink),
+        Some(e) => sqlx::query(
+            "UPDATE audit_export_cursor SET last_error = ?, last_error_at = ? WHERE sink = ?",
+        )
+        .bind(e.chars().take(2000).collect::<String>())
+        .bind(now)
+        .bind(sink),
+    };
+    query.execute(pool).await?;
+    Ok(())
+}
+
+/// Leader election by lease: only the holder of the sink's lease exports.
+/// Returns `true` if `owner` holds it now (newly taken, or renewed). Another
+/// worker can take it only after it expires, i.e. when the holder stopped.
+pub async fn acquire_export_lease(
+    pool: &MySqlPool,
+    sink: &str,
+    owner: &str,
+    lease: std::time::Duration,
+) -> Result<bool, sqlx::Error> {
+    let now = Utc::now();
+    let until = now + chrono::Duration::from_std(lease).unwrap_or(chrono::Duration::seconds(30));
+    let rows = sqlx::query(
+        "UPDATE audit_export_cursor SET lease_owner = ?, lease_until = ?
+         WHERE sink = ? AND (lease_owner = ? OR lease_owner IS NULL OR lease_until < ?)",
+    )
+    .bind(owner)
+    .bind(until)
+    .bind(sink)
+    .bind(owner)
+    .bind(now)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(rows == 1)
+}

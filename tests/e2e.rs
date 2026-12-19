@@ -1,6 +1,10 @@
 //! End-to-end test: real database (OceanBase or MySQL), real SFTP server,
 //! real HTTP API, the whole batch flow.
 //!
+//! The API and the worker run as two separate pieces, as in production: the
+//! test talks to the API only, and the worker loop (started here in-process)
+//! does the batch work it is asked for through the `scan_requests` table.
+//!
 //! Skipped unless `E2E=1`. Uses the same `DB_*` and `SFTP_*` variables as the
 //! service. Each run creates its own database and SFTP folders, so it can run
 //! against a shared environment.
@@ -22,22 +26,32 @@ use benefit_evaluator::{
     domain::{evaluation::sha256_hex, period::Period},
     http,
     infra::{db, loki::LokiClient, sftp::SftpClient},
-    service::{audit_export, batch::BatchService, rules},
+    service::{
+        audit_export,
+        batch::BatchService,
+        rules,
+        worker::{self, WorkerSettings},
+    },
     state::AppState,
     testdata::{self, GenSpec},
 };
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
+use sqlx::MySqlPool;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlSslMode};
+use tokio::sync::watch;
 
 /// Requests captured by the fake Loki: (Authorization header, JSON body).
 type Captured = Arc<Mutex<Vec<(String, Value)>>>;
 
 struct Env {
     config: AppConfig,
+    pool: MySqlPool,
     base: String,
     http: reqwest::Client,
     run_id: String,
+    /// Keeps the worker loops running; send `true` to stop them.
+    shutdown: watch::Sender<bool>,
 }
 
 impl Env {
@@ -77,6 +91,32 @@ impl Env {
 
     /// Upload a generated file + `.done` marker (with checksum) like the sender would.
     async fn deliver(&self, spec: &GenSpec) -> testdata::Expected {
+        self.deliver_with_sha(spec).await.0
+    }
+
+    /// Start a worker loop, like `benefit-evaluator worker` does.
+    fn start_worker(&self, name: &str, schedule_every: Option<Duration>) {
+        let batches = BatchService::new(
+            self.pool.clone(),
+            self.config.sftp.clone(),
+            self.config.batch.clone(),
+        );
+        let settings = WorkerSettings {
+            worker_id: format!("{name}-{}", self.run_id),
+            scheduler_enabled: schedule_every.is_some(),
+            poll_interval: schedule_every.unwrap_or(Duration::from_secs(3600)),
+            request_poll: Duration::from_millis(100),
+        };
+        tokio::spawn(worker::run(
+            self.pool.clone(),
+            batches,
+            settings,
+            Default::default(),
+            self.shutdown.subscribe(),
+        ));
+    }
+
+    async fn deliver_with_sha(&self, spec: &GenSpec) -> (testdata::Expected, String) {
         let mut bytes = Vec::new();
         let expected = testdata::generate(spec, &mut bytes).unwrap();
         let dir = std::env::temp_dir().join(format!("e2e-{}", self.run_id));
@@ -92,7 +132,7 @@ impl Env {
             .await
             .unwrap();
         sftp.close().await;
-        expected
+        (expected, sha256_hex(&bytes))
     }
 }
 
@@ -156,18 +196,25 @@ async fn setup() -> Option<Env> {
     db::migrate(&pool).await.unwrap();
     rules::seed_defaults(&pool).await.unwrap();
 
-    let batches = BatchService::new(pool.clone(), config.sftp.clone(), config.batch.clone());
-    let app = http::router(AppState::new(pool, batches, Default::default()));
+    // The API: request/response only, no batch machinery.
+    let app = http::router(AppState::new(pool.clone(), Duration::from_secs(600)));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    Some(Env {
+    let (shutdown, _) = watch::channel(false);
+    let env = Env {
         config,
+        pool,
         base: format!("http://{addr}"),
         http: reqwest::Client::new(),
         run_id,
-    })
+        shutdown,
+    };
+    // The worker: answers manual scan requests (schedule off, so every step
+    // below decides exactly when a scan happens).
+    env.start_worker("worker-a", None);
+    Some(env)
 }
 
 fn spec(customers: u64, period: &str, invalid: u64, seed: u64) -> GenSpec {
@@ -327,6 +374,111 @@ async fn full_batch_flow() {
     );
     sftp.close().await;
 
+    // ---- 4b. The API only queues scans; the worker runs them. ----
+    let (status, queued) = env.post("/api/batches/scan", json!({})).await;
+    assert_eq!(status, 202, "{queued}");
+    let request_id = queued["request_id"].as_str().unwrap().to_string();
+    let mut request = Value::Null;
+    for _ in 0..100 {
+        request = env
+            .get(&format!("/api/batches/scan-requests/{request_id}"))
+            .await;
+        if request["status"] == "DONE" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(request["status"], "DONE", "{request}");
+    assert_eq!(request["requested_by"], "e2e-test");
+    assert!(
+        request["worker_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("worker-a")
+    );
+    assert!(request["report"]["files"].is_array());
+
+    // ---- 4c. A worker died mid-batch: its claim blocks others until the lease
+    // runs out, then the file is taken over and processed exactly once. ----
+    let (september, sept_sha) = env.deliver_with_sha(&spec(400, "202609", 0, 5)).await;
+    let dead_batch = uuid::Uuid::now_v7().to_string();
+    sqlx::query(
+        "INSERT INTO inbound_files (file_sha256, file_name, status, batch_id, updated_at)
+         VALUES (?, 'customer_events_202609.csv', 'PROCESSING', ?, NOW(6))",
+    )
+    .bind(&sept_sha)
+    .bind(&dead_batch)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO batches (id, file_name, file_sha256, period, status, rule_versions, started_at)
+         VALUES (?, 'customer_events_202609.csv', ?, '2026-09', 'PROCESSING', '[]', NOW(6))",
+    )
+    .bind(&dead_batch)
+    .bind(&sept_sha)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    // Fresh claim: someone else is on it, hands off.
+    let report = env.scan().await;
+    assert_eq!(report["files"][0]["outcome"], "in_progress", "{report}");
+    assert_eq!(report["files"][0]["batch_id"], dead_batch.as_str());
+    // The owner stopped renewing (it died): age the claim past the lease.
+    sqlx::query("UPDATE inbound_files SET updated_at = ? WHERE file_sha256 = ?")
+        .bind(chrono::Utc::now() - chrono::Duration::hours(1))
+        .bind(&sept_sha)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let report = env.scan().await;
+    assert_eq!(report["files"][0]["outcome"], "completed", "{report}");
+    // (Benefit counts differ from the generator now: CC_CASHBACK v2 is active.)
+    let sept_id = report["files"][0]["batch_id"].as_str().unwrap();
+    let sept = env.get(&format!("/api/batches/{sept_id}")).await;
+    assert_eq!(sept["rows_read"], september.rows);
+    let dead = env.get(&format!("/api/batches/{dead_batch}")).await;
+    assert_eq!(dead["status"], "FAILED");
+    assert!(
+        dead["error"].as_str().unwrap().contains("abandoned"),
+        "{dead}"
+    );
+
+    // ---- 4d. Two scheduled workers, one file: processed exactly once. ----
+    env.start_worker("worker-b", Some(Duration::from_millis(300)));
+    env.start_worker("worker-c", Some(Duration::from_millis(300)));
+    let (august, aug_sha) = env.deliver_with_sha(&spec(2_000, "202608", 0, 9)).await;
+    let mut done = false;
+    for _ in 0..200 {
+        let (status,): (String,) =
+            sqlx::query_as("SELECT status FROM inbound_files WHERE file_sha256 = ?")
+                .bind(&aug_sha)
+                .fetch_optional(&env.pool)
+                .await
+                .unwrap()
+                .unwrap_or(("NONE".into(),));
+        if status == "COMPLETED" {
+            done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(done, "scheduled workers did not process the August file");
+    tokio::time::sleep(Duration::from_secs(1)).await; // a few more scheduled scans
+    let (batches_for_file, rows): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), CAST(COALESCE(SUM(rows_read), 0) AS SIGNED) FROM batches WHERE file_sha256 = ?",
+    )
+    .bind(&aug_sha)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        batches_for_file, 1,
+        "the file must produce exactly one batch"
+    );
+    assert_eq!(rows as u64, august.rows);
+    let _ = env.shutdown.send(true);
+
     // ---- 5. Customer history and audit trail. ----
     let some_customer = {
         let out = env.get(&format!("/api/batches/{batch_id}")).await;
@@ -370,6 +522,8 @@ async fn full_batch_flow() {
         "BATCH_DUPLICATE_SKIPPED",
         "RULE_VERSION_CREATED",
         "BATCH_FAILED",
+        "SCAN_REQUESTED",
+        "BATCH_ABANDONED",
     ] {
         assert!(
             actions.iter().any(|a| a == expected_action),
@@ -410,6 +564,26 @@ async fn full_batch_flow() {
     })
     .unwrap();
     let pool = db::connect_lazy(&env.config.database);
+    assert_eq!(env.get("/api/audit/export").await["enabled"], false);
+    audit_export::register(&pool, Some(&client)).await.unwrap();
+    let export = env.get("/api/audit/export").await;
+    assert_eq!(export["enabled"], true, "{export}");
+    // Only one worker may export at a time: the lease.
+    assert!(
+        audit_export::acquire_lease(&pool, "exporter-1")
+            .await
+            .unwrap()
+    );
+    assert!(
+        audit_export::acquire_lease(&pool, "exporter-1")
+            .await
+            .unwrap()
+    ); // renew
+    assert!(
+        !audit_export::acquire_lease(&pool, "exporter-2")
+            .await
+            .unwrap()
+    );
     let sent = audit_export::export_once(&pool, &client).await.unwrap();
     assert_eq!(sent, actions.len());
     // Second run sends nothing new (cursor persisted).

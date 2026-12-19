@@ -1,4 +1,8 @@
-//! Shared application state handed to every HTTP handler.
+//! Shared state handed to every HTTP handler of the API process.
+//!
+//! The API holds no batch machinery: no SFTP client, no scheduler. It reads
+//! batches from the database and asks the worker for scans through the
+//! `scan_requests` table.
 
 use std::{sync::Arc, time::Duration};
 
@@ -8,7 +12,6 @@ use tokio::sync::RwLock;
 use crate::{
     domain::evaluation::{RuleSet, RuleSource},
     infra::rule_store,
-    service::{audit_export::SharedExportStatus, batch::BatchService},
 };
 
 /// Cloned once per request by Axum, so every field must be cheap to clone
@@ -16,18 +19,17 @@ use crate::{
 #[derive(Clone)]
 pub struct AppState {
     pub db: MySqlPool,
-    pub batches: BatchService,
-    pub export_status: SharedExportStatus,
     pub active_rules: ActiveRulesCache,
+    /// How long `POST /api/batches/scan?wait=true` waits for the worker.
+    pub scan_wait_timeout: Duration,
 }
 
 impl AppState {
-    pub fn new(db: MySqlPool, batches: BatchService, export_status: SharedExportStatus) -> Self {
+    pub fn new(db: MySqlPool, scan_wait_timeout: Duration) -> Self {
         Self {
             active_rules: ActiveRulesCache::new(db.clone()),
             db,
-            batches,
-            export_status,
+            scan_wait_timeout,
         }
     }
 }

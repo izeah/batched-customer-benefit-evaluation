@@ -45,9 +45,10 @@ sha=$(cat "$file.done")
 echo "== Batch: processing (file sha256 ${sha:0:12}...)"
 start=$(python3 -c 'import time;print(time.time())')
 batch=""
-for _ in $(seq 1 600); do
-  # Trigger a scan; 409 means the scheduler is already scanning, which is fine.
-  curl -s -o /dev/null -X POST "$BASE_URL/api/batches/scan" || true
+# Ask the worker to scan now (the API queues the request; the worker's own
+# schedule would also pick the file up within POLL_INTERVAL_SECS).
+curl -s -o /dev/null -X POST -H "X-Actor: loadtest" "$BASE_URL/api/batches/scan" || true
+for _ in $(seq 1 1200); do
   batch=$(curl -fsS "$BASE_URL/api/batches?limit=20" | python3 -c "
 import json,sys
 for b in json.load(sys.stdin):

@@ -114,11 +114,40 @@ OceanBase (6 GB memory limit, its own CPU use) and `oha` on the same 4 vCPUs.
 The batch is faster than run 1 because the runner's CPUs are faster per core
 and the database writes (`persist benefits`) were quicker on OceanBase.
 
+## Run 3: API + worker split, real OceanBase in Docker (19 Dec 2026)
+
+First 1M-customer run on **real OceanBase** (CE 4.4.2, mini mode) after the
+scheduler moved into its own worker process. Dev container, 4 vCPU, 16 GB RAM;
+OceanBase, SFTP, API and worker all in Docker on the same machine; the batch
+was picked up by the worker's **scheduled** scan (no manual trigger).
+
+| Metric | Value |
+|---|---|
+| File | 366 MB, 5,528,127 rows, 1,000,000 customers |
+| Benefits granted | 93,690 (generator expected 93,690) |
+| Pipeline time (download to archive) | 21.7 s |
+| Throughput | ~255k rows/s, ~49k customers/s |
+| Phases (ms) | download 1,459 · parse + aggregate 3,766 · evaluate 8,969 · persist benefits 7,213 · write output 121 · upload 86 |
+
+**Failure drill in the same run.** Two worker replicas were running
+(`--scale worker=2`, `BATCH_CLAIM_LEASE_SECS=20`). The second worker saw the
+file claimed and skipped it (`in_progress`). The worker processing the batch
+was killed with `docker kill` 5 s in. 23 s later the surviving worker's
+scheduled scan took the file over (`BATCH_ABANDONED` for the dead run), and
+processed it once, with the exact expected result above. The audit chain
+verified (`valid: true`) and, with local Loki and two workers running, exactly
+one worker exported (18 events in the database, 18 lines in Loki).
+
+The batch is slower than run 2 because OceanBase, the worker and the load all
+share 4 vCPUs here, and OceanBase mini mode is capped; persisting 93k benefits
+took 7 s of the 21.7 s.
+
 ## How to read these numbers in an interview
 
 - A bank's monthly file of 1M customers is processed in well under a minute on
   4 cores; the requirement is "monthly", so there is a lot of headroom.
 - The design scales out by splitting files (for example by customer-id range)
-  across instances; the idempotency registry and the audit chain already work
-  with several instances.
+  across worker replicas; file claims (with lease), the scan request queue, the
+  export lease and the audit chain all work with several workers. The API
+  scales separately.
 - The API TPS number measures the rule engine path over HTTP, not the batch.

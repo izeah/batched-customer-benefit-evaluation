@@ -42,8 +42,10 @@ pub async fn ping(pool: &MySqlPool) -> Result<(), sqlx::Error> {
 /// Apply pending migrations from `migrations/` (embedded at compile time).
 ///
 /// Locking is off: sqlx's MySQL migrator takes `GET_LOCK()`, which is not
-/// something to rely on across MySQL-compatible engines. One instance runs
-/// migrations at startup, which is enough for this deployment.
+/// something to rely on across MySQL-compatible engines. So exactly one
+/// process migrates: the one-shot `benefit-evaluator migrate` (the `migrate`
+/// service in docker-compose). The API and the worker only wait for it, see
+/// [`wait_for_schema`].
 pub async fn migrate(pool: &MySqlPool) -> Result<(), sqlx::migrate::MigrateError> {
     let mut migrator = sqlx::migrate!("./migrations");
     migrator.set_locking(false);
@@ -62,5 +64,44 @@ pub async fn wait_until_ready(pool: &MySqlPool, timeout: Duration) -> Result<(),
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         }
+    }
+}
+
+/// Wait until every migration embedded in this binary has been applied, so
+/// the API and the worker never start against an old schema. They do not
+/// migrate themselves: that is the `migrate` command's job.
+pub async fn wait_for_schema(pool: &MySqlPool, timeout: Duration) -> anyhow::Result<()> {
+    let expected: Vec<i64> = sqlx::migrate!("./migrations")
+        .iter()
+        .filter(|m| m.migration_type.is_up_migration())
+        .map(|m| m.version)
+        .collect();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let applied: Result<Vec<(i64,)>, _> =
+            sqlx::query_as("SELECT version FROM _sqlx_migrations WHERE success = 1")
+                .fetch_all(pool)
+                .await;
+        let missing: Vec<i64> = match &applied {
+            Ok(rows) => expected
+                .iter()
+                .copied()
+                .filter(|v| !rows.iter().any(|(a,)| a == v))
+                .collect(),
+            Err(_) => expected.clone(),
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!(
+                "database schema is not up to date (missing migrations {missing:?}); run `benefit-evaluator migrate` first"
+            );
+        }
+        tracing::info!(
+            ?missing,
+            "waiting for database migrations (`benefit-evaluator migrate`)"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }

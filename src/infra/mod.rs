@@ -7,4 +7,5 @@ pub mod batch_store;
 pub mod db;
 pub mod loki;
 pub mod rule_store;
+pub mod scan_request_store;
 pub mod sftp;

@@ -8,7 +8,7 @@ use crate::{
     domain::audit::{AuditRecord, ChainVerification},
     error::AppResult,
     infra::audit_store::{self, AuditFilter},
-    service::audit_export::ExportStatus,
+    service::audit_export::{self, ExportStatus},
     state::AppState,
 };
 
@@ -40,6 +40,7 @@ pub async fn verify(State(state): State<AppState>) -> AppResult<Json<ChainVerifi
     Ok(Json(audit_store::verify_chain(&state.db).await?))
 }
 
-pub async fn export_status(State(state): State<AppState>) -> Json<ExportStatus> {
-    Json(state.export_status.lock().await.clone())
+/// Status of the export to Grafana Cloud, as recorded by the worker.
+pub async fn export_status(State(state): State<AppState>) -> AppResult<Json<ExportStatus>> {
+    Ok(Json(audit_export::status(&state.db).await?))
 }

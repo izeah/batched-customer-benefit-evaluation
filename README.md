@@ -13,6 +13,7 @@ audit trail in OceanBase that is also shipped to Grafana Cloud.
 | Database | [OceanBase](https://github.com/oceanbase/oceanbase) CE 4.4 LTS, MySQL mode (via `sqlx`) |
 | File transfer | SFTP (OpenSSH server container, pure-Rust client `russh`) |
 | Audit trail | Append-only, hash-chained table in OceanBase + export to Grafana Cloud Logs (Loki) |
+| Processes | One image, two long-running roles: **API** (`api`) and **worker** (`worker`: scheduler, batches, audit export), plus a one-shot `migrate` job |
 | Deployment | Docker Compose; multi-arch images (amd64 and Apple Silicon arm64); distroless runtime |
 
 **Measured** (conditions in [docs/LOADTEST.md](docs/LOADTEST.md); every run
@@ -65,33 +66,57 @@ result to Core Banking. Because this is a bank, every action leaves an audit tra
 
 ## Architecture
 
+The service runs as **two processes from one image**: the **API** answers
+requests and nothing else; the **worker** does everything that runs on a timer
+(the monthly batch "cron", manual scan requests, the audit export). They share
+only the database. A one-shot **migrate** job prepares the schema before
+either starts.
+
 ```mermaid
 flowchart LR
     CD[(Customer Data<br/>external system)]
     CB([Core Banking])
     GC([Grafana Cloud<br/>Loki])
+    OPS([Operators /<br/>business users])
 
-    subgraph BE[Benefit Evaluator - this repo, one Rust service]
+    subgraph BE[Benefit Evaluator - this repo, one Rust image]
         direction TB
-        SCH[Scheduler / POST /api/batches/scan]
-        PIPE[Batch pipeline<br/>stream, validate, aggregate]
-        ENG[Zen Engine<br/>parallel evaluation]
-        API[Axum API<br/>rules, batches, audit, dry-run]
-        EXP[Audit exporter<br/>transactional outbox]
-        DB[(OceanBase<br/>rules + immutable versions<br/>batches, benefits<br/>hash-chained audit log)]
-        SCH --> PIPE --> ENG
-        ENG -- active rule versions --> DB
-        PIPE -- batch, benefits, audit --> DB
+        MIG[migrate<br/>one-shot: schema + default rules]
+        subgraph APIP[api process]
+            API[Axum API<br/>rules, batches, audit, dry-run<br/>POST /api/batches/scan queues a request]
+        end
+        subgraph WRK[worker process]
+            SCH[Scheduler<br/>every POLL_INTERVAL_SECS<br/>+ queued scan requests]
+            PIPE[Batch pipeline<br/>stream, validate, aggregate]
+            ENG[Zen Engine<br/>parallel evaluation]
+            EXP[Audit exporter<br/>transactional outbox]
+            SCH --> PIPE --> ENG
+        end
+        DB[(OceanBase<br/>rules + immutable versions<br/>batches, benefits, scan requests<br/>file claims with lease<br/>hash-chained audit log)]
+        MIG --> DB
         API --> DB
+        SCH -- claim scan requests --> DB
+        PIPE -- claim file, batch, benefits, audit --> DB
+        ENG -- active rule versions --> DB
         EXP -- read new events --> DB
     end
 
+    OPS -- HTTP :8080 --> API
     CD -- SFTP files/inbound<br/>CSV + .done marker --> PIPE
     PIPE -- SFTP files/outbound<br/>CSV + .done marker --> CB
     EXP -- Loki push API --> GC
 ```
 
-Inside the service: `http` (routing) → `service` (use cases) → `domain` (pure
+| Process | Command | Does | Scales |
+|---|---|---|---|
+| `migrate` | `benefit-evaluator migrate` | Applies migrations, seeds the two programmes, exits 0 | Exactly one run per deploy |
+| `app` | `benefit-evaluator api` | HTTP API on 8080. No timers, no SFTP, no batch work | Any number of replicas behind a load balancer |
+| `worker` | `benefit-evaluator worker` | Scheduled scans, manual scan requests, batch pipeline, audit export; health/status on 8081 (internal) | Several replicas are safe: file claims and the export use leases in the database |
+
+Why the split, and how two workers never process the same file:
+[DESIGN-NOTES §5.10](docs/DESIGN-NOTES.md#510-api-and-worker-as-separate-processes).
+
+Inside each process: `http` (routing) → `service` (use cases) → `domain` (pure
 logic, no I/O) + `infra` (OceanBase, SFTP, Loki). See
 [DESIGN-NOTES §3](docs/DESIGN-NOTES.md#3-why-this-architecture).
 
@@ -102,21 +127,26 @@ sequenceDiagram
     autonumber
     participant CD as Customer Data
     participant SFTP as SFTP server
-    participant BE as Benefit Evaluator
+    participant API as API
+    participant BE as Worker
     participant DB as OceanBase
     participant CB as Core Banking
     participant GC as Grafana Cloud
 
     CD->>SFTP: customer_events_202612.csv, then .done (contains SHA-256)
-    BE->>SFTP: scheduler finds a file with its .done marker
+    opt manual trigger
+        API->>DB: POST /api/batches/scan writes a PENDING scan request
+        BE->>DB: worker picks the request up (within ~1 s)
+    end
+    BE->>SFTP: scheduled (every 30 s) or requested scan finds a file with its .done marker
     BE->>BE: download, SHA-256 while streaming, compare with marker
-    BE->>DB: claim file by SHA-256 (already done? skip + audit)
+    BE->>DB: claim file by SHA-256 with a lease (already done? skip + audit; another worker on it? leave it)
     BE->>DB: load + compile ACTIVE rule versions (snapshot stored on the batch)
     BE->>BE: stream CSV, validate rows, aggregate per customer
     BE->>BE: evaluate customers on N threads with Zen Engine
     BE->>DB: store granted benefits
     BE->>SFTP: upload customer_benefits_202612.csv (.part, rename), then .done
-    BE->>DB: batch COMPLETED + audit event (one transaction)
+    BE->>DB: batch COMPLETED + audit event (one transaction, only if the claim is still ours)
     BE->>SFTP: move inbound file to files/archive
     BE-->>GC: exporter ships new audit events
     CB->>SFTP: picks up the benefits file
@@ -126,6 +156,12 @@ Failure anywhere between loading rules and uploading = batch `FAILED` with the
 reason, partial rows removed, `BATCH_FAILED` audited, **nothing sent to Core
 Banking**. If more than 1% of rows are invalid (configurable) the whole file is
 rejected; otherwise invalid rows are skipped and listed.
+
+While a worker processes a file it renews its claim every 30 s. If the worker
+dies (container killed, machine lost), the claim expires after
+`BATCH_CLAIM_LEASE_SECS` (120 s) and the next scan, on any worker, takes the
+file over: the dead run is closed as `FAILED` (`BATCH_ABANDONED` in the audit
+log) and the file is processed again, exactly once.
 
 ### Files
 
@@ -165,18 +201,22 @@ the requirements**. Full reasoning, alternatives and trade-offs:
 | 8 | **Audit in OceanBase (system of record) + Grafana Cloud (copy)** via a transactional outbox | Nothing lost when Grafana Cloud is down; changes and their audit commit together. |
 | 9 | **Hash-chained audit log** with `/api/audit/verify` | Editing or deleting any past audit row is detectable. |
 | 10 | **Exact money** (`rust_decimal` end to end, also inside Zen) | `9,999,999.99` never becomes `10,000,000`. |
-| 11 | **One stateless service, clean layers** | Simple to run and review; more instances can share the work safely. |
-| 12 | **Distroless non-root image, config from env, secrets masked in logs** | Small attack surface; nothing secret in the repo or the logs. |
+| 11 | **One image, two processes: API and worker** (+ one-shot `migrate`) | A heavy batch never slows the API, a worker restart never drops API traffic, each scales on its own; still one codebase and one image to build. |
+| 12 | **The database is the queue and the lock**: scan requests table, file claims and export with leases | No message broker to run; several workers are safe and a dead worker never leaves a file stuck. |
+| 13 | **Distroless non-root image, config from env, secrets masked in logs** | Small attack surface; nothing secret in the repo or the logs. |
 
 ## Features
 
 | Feature | Status |
 |---|---|
 | Axum service, liveness `/health/live`, readiness `/health/ready` (checks OceanBase) | ✅ |
-| OceanBase schema migrations at startup; default rules seeded on first start | ✅ |
+| Separate processes: API, worker (scheduler + batches + audit export), one-shot migrate job | ✅ |
+| OceanBase schema migrations in a one-shot job; default rules seeded on first run | ✅ |
 | Rule management API: create, new version (validated before saving), activate, deactivate, history | ✅ |
 | Dry-run evaluation API (active rules or a specific version) for testing a rule before activating it | ✅ |
-| SFTP polling scheduler + manual trigger; `.done` marker and checksum verification | ✅ |
+| SFTP polling scheduler in the worker + manual trigger through the API (queued in the database); `.done` marker and checksum verification | ✅ |
+| File claims with lease + heartbeat: safe with several workers, a dead worker's file is taken over | ✅ |
+| Docker healthchecks for API and worker (distroless: the binary probes itself), restart policies, graceful worker drain | ✅ |
 | Streaming CSV parsing with per-row validation; rejected rows stored with reasons | ✅ |
 | Per-customer monthly aggregation with exact decimals | ✅ |
 | Parallel evaluation with Zen Engine (one thread per core) | ✅ |
@@ -185,7 +225,7 @@ the requirements**. Full reasoning, alternatives and trade-offs:
 | Batch API: list, detail with per-phase timings, rejections; customer benefit history | ✅ |
 | Hash-chained, append-only audit log + verification endpoint | ✅ |
 | Audit export to Grafana Cloud Logs (Loki) via transactional outbox; local Loki + Grafana profile | ✅ |
-| Structured JSON logging, graceful shutdown | ✅ |
+| Structured JSON logging, graceful shutdown (API finishes requests, worker finishes the running batch) | ✅ |
 | Multi-stage Dockerfile, distroless non-root runtime, multi-arch compose stack | ✅ |
 | Unit tests, HTTP tests, end-to-end test, load test with correctness check | ✅ |
 | CI: fmt, clippy, tests, e2e + load test against real OceanBase in GitHub Actions | ✅ |
@@ -229,19 +269,30 @@ cp .env.example .env      # local-only settings, git-ignored
 ### 3. Start the stack
 
 ```bash
-make up          # builds the app image and starts oceanbase + sftp + app
-make ps          # wait until oceanbase is "healthy" (2-5 minutes on first boot)
+make up          # = docker compose up -d --build
+make ps          # wait until oceanbase, app and worker are "healthy"
+                 # (OceanBase needs 2-5 minutes on first boot; migrate shows "Exited (0)")
 curl -s localhost:8080/health/ready
 # {"status":"ready","database":"up"}
 ```
 
+You should see five containers: `oceanbase`, `sftp`, `migrate` (exited 0, it
+only runs once), `app` (the API, healthy) and `worker` (healthy).
+
+```bash
+make logs-worker   # the scheduler: one "scan finished" line every 30 s
+make worker-status # what the worker is doing right now (its internal /status page)
+```
+
 `make` lists every shortcut (`make logs`, `make sql`, `make down`, `make reset`, ...).
 
-### Running the app on the host (faster edit-compile loop)
+### Running on the host (faster edit-compile loop)
 
 ```bash
 make db          # only OceanBase + SFTP in Docker
-make run         # cargo run, reads .env (DB at 127.0.0.1:2881, SFTP at 127.0.0.1:2222)
+make migrate     # cargo run -- migrate (schema + default rules)
+make run         # terminal 1: the API (reads .env; DB at 127.0.0.1:2881)
+make run-worker  # terminal 2: the worker (SFTP at 127.0.0.1:2222, status on :8081)
 ```
 
 ## Demo
@@ -275,7 +326,10 @@ make demo-data   # 10,000 customers, 20 invalid rows, into ./data/sftp/inbound (
 cat data/sftp/customer_events_202612.expected.json   # what the result must be
 ```
 
-**4. Run the batch** (or wait up to 30 s for the scheduler)
+**4. Run the batch** (or wait up to 30 s for the worker's schedule)
+
+`make scan` asks the API, the API queues a scan request, the worker runs it and
+the API returns the report. `make logs-worker` shows the worker doing it.
 
 ```bash
 make scan
@@ -339,19 +393,23 @@ written to the audit log). Errors are `{"error": {"code", "message"}}`.
 | POST | `/api/rules/{code}/activate` | `{version}`: make a version active |
 | POST | `/api/rules/{code}/deactivate` | Stop a programme |
 | POST | `/api/evaluate[?rule=&version=]` | Dry-run one customer `{customer_id, period, events[]}` |
-| POST | `/api/batches/scan[?wait=true]` | Process inbound files now (202, or the report with `wait=true`) |
+| POST | `/api/batches/scan[?wait=true]` | Ask the worker to scan now: 202 + `request_id` (joins a request that is already waiting), or the report with `wait=true` |
+| GET | `/api/batches/scan-requests/{id}` | A scan request: `PENDING`, `RUNNING`, `DONE` (with report) or `FAILED`, and which worker ran it |
 | GET | `/api/batches` | Recent batches with counts, timings, throughput |
 | GET | `/api/batches/{id}` | One batch |
 | GET | `/api/batches/{id}/rejections` | Rejected rows with line number and reason |
 | GET | `/api/customers/{id}/benefits` | Benefits a customer received, per period |
 | GET | `/api/audit?batch_id=&entity_type=&entity_id=&after_id=&limit=` | Audit events |
 | GET | `/api/audit/verify` | Recompute the hash chain, report the first broken event |
-| GET | `/api/audit/export` | Grafana Cloud export status (cursor, last error) |
+| GET | `/api/audit/export` | Grafana Cloud export status, as recorded by the worker (cursor, last error) |
+
+The worker has its own small server on port 8081, inside the Docker network
+only: `/health/live`, `/health/ready`, `/status` (`make worker-status`).
 
 ## Audit trail in Grafana (Cloud or local)
 
 Every audit event is in the `audit_events` table (system of record). When
-`LOKI_URL` is set, a background exporter also pushes each event to Loki, one
+`LOKI_URL` is set, the worker's exporter also pushes each event to Loki, one
 log line per event, labels `app="benefit-evaluator"`, `kind="audit"`, `env`, `action`.
 
 ### Grafana Cloud (one-time setup, about 5 minutes)
@@ -378,10 +436,10 @@ issues or commits; it only goes into your local `.env`.
    LOKI_ENV_LABEL=local
    ```
 
-7. Restart the app and check the exporter:
+7. Restart the worker (the exporter runs there) and check it:
 
    ```bash
-   docker compose up -d app
+   docker compose up -d worker
    curl -s localhost:8080/api/audit/export
    # {"enabled":true,"last_exported_id":12,"last_error":null,...}
    ```
@@ -399,7 +457,7 @@ the policy lacks the `logs:write` scope. Grafana docs:
 
 ```bash
 echo 'LOKI_URL=http://loki:3100' >> .env
-make up-observability        # oceanbase + sftp + app + loki + grafana
+make up-observability        # oceanbase + sftp + migrate + app + worker + loki + grafana
 open http://localhost:3000   # Grafana, Loki data source pre-configured; Explore -> {app="benefit-evaluator"}
 ```
 
@@ -416,25 +474,31 @@ CUSTOMERS=1000000 make loadtest
 - The **end-to-end test** (`tests/e2e.rs`) uses its own database and SFTP
   folders, and checks: exact counts and cashback total, outbound checksum,
   duplicate skip, a new rule version changing results, a bad file failing as a
-  whole with nothing sent, customer history, audit verification, Loki export.
+  whole with nothing sent, scans queued by the API and run by the worker, a
+  dead worker's file taken over after its lease, two scheduled workers
+  processing one file exactly once, customer history, audit verification, the
+  export lease, Loki export.
 - The **load test** (`scripts/loadtest.sh`) fails if the output does not match
   the generator's expected result. Results: [docs/LOADTEST.md](docs/LOADTEST.md).
 - **CI** runs everything on GitHub Actions, including the e2e and load test
-  against the real OceanBase image, and checks that audit events reached Loki.
+  against the real OceanBase image, checks that `migrate` exited 0, that API
+  and worker are healthy, that the scheduled scan ran in the worker and not in
+  the API, and that audit events reached Loki.
 
 ## Project layout
 
 ```text
 .
 ├── src/
-│   ├── main.rs              # bootstrap: config, DB wait + migrate + seed, scheduler, exporter, HTTP
+│   ├── main.rs              # command dispatch: api | worker | migrate | healthcheck
+│   ├── cmd/                 # start-up of each command (api.rs, worker.rs, migrate.rs, healthcheck.rs)
 │   ├── config.rs            # typed config from env (secrets masked)
 │   ├── error.rs             # HTTP error type
 │   ├── state.rs             # shared state, cached compiled rules for the dry-run API
 │   ├── domain/              # pure logic: period, customer events + aggregation, evaluation (Zen), audit chain
-│   ├── service/             # use cases: rules, batch pipeline, scheduler, audit export
-│   ├── infra/               # OceanBase stores, SFTP client, Loki client
-│   ├── http/                # Axum routes: health, rules, evaluate, batches, audit
+│   ├── service/             # use cases: rules, batch pipeline, worker loop, audit export
+│   ├── infra/               # OceanBase stores (incl. scan requests), SFTP client, Loki client
+│   ├── http/                # Axum routes: health, rules, evaluate, batches, audit; worker health/status
 │   ├── testdata.rs          # deterministic data generator with expected results
 │   └── bin/gen_data.rs      # CLI for the generator
 ├── rules/                   # the two programmes from the brief (Zen JDM), seeded on first start
@@ -444,7 +508,7 @@ CUSTOMERS=1000000 make loadtest
 ├── docs/                    # DESIGN-NOTES (EN/ID), LOADTEST, learning notes (ID)
 ├── docker/                  # Grafana provisioning for the local observability profile
 ├── Dockerfile               # multi-stage build -> distroless non-root runtime
-├── docker-compose.yml       # oceanbase + sftp + app (+ loki + grafana profile)
+├── docker-compose.yml       # oceanbase + sftp + migrate + app + worker (+ loki + grafana profile)
 └── Makefile                 # shortcuts
 ```
 
@@ -454,7 +518,10 @@ All settings are environment variables (`.env` for local runs; see `.env.example
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `APP_HTTP_ADDR` | `0.0.0.0:8080` | HTTP bind address |
+| `APP_HTTP_ADDR` | `0.0.0.0:8080` | API: HTTP bind address |
+| `SCAN_WAIT_TIMEOUT_SECS` | `900` | API: how long `scan?wait=true` waits for the worker before answering 202 |
+| `WORKER_HTTP_ADDR` | `0.0.0.0:8081` | Worker: health/status server |
+| `WORKER_ID` | container hostname | Worker: name recorded on the scan requests it runs |
 | `DB_HOST` / `DB_PORT` | `127.0.0.1` / `2881` | OceanBase address |
 | `DB_USER` / `DB_PASSWORD` / `DB_NAME` | `root@test` / – / `benefit_evaluator` | OceanBase credentials (`user@tenant`) |
 | `DB_MAX_CONNECTIONS` | `10` | Pool size |
@@ -462,13 +529,15 @@ All settings are environment variables (`.env` for local runs; see `.env.example
 | `SFTP_USER` / `SFTP_PASSWORD` | `benefit` / – | SFTP credentials |
 | `SFTP_HOST_KEY_FINGERPRINT` | empty | Pin the server key (`SHA256:...`); empty accepts any (dev only) |
 | `SFTP_INBOUND_DIR` / `SFTP_OUTBOUND_DIR` / `SFTP_ARCHIVE_DIR` | `files/inbound` / `files/outbound` / `files/archive` | Remote folders |
-| `SCHEDULER_ENABLED` / `POLL_INTERVAL_SECS` | `true` / `30` | Automatic polling |
+| `SCHEDULER_ENABLED` / `POLL_INTERVAL_SECS` | `true` / `30` | Worker: scheduled scans and their interval |
+| `SCAN_REQUEST_POLL_MS` | `1000` | Worker: how often it looks for scan requests from the API |
+| `BATCH_CLAIM_LEASE_SECS` | `120` | Worker: a file claim not renewed for this long is taken over (renewed every quarter of it) |
 | `BATCH_MAX_REJECT_RATIO` | `0.01` | Fail the file above this share of invalid rows |
 | `EVAL_WORKERS` | number of CPUs | Evaluation threads |
 | `INSERT_CHUNK_SIZE` | `1000` | Rows per multi-row INSERT |
 | `WORK_DIR` | system temp | Local scratch space |
 | `LOKI_URL` / `LOKI_USER` / `LOKI_TOKEN` / `LOKI_ENV_LABEL` | empty / – / – / `local` | Audit export; empty URL disables it |
-| `SEED_DEFAULT_RULES` | `true` | Seed the two programmes when the rule table is empty |
+| `SEED_DEFAULT_RULES` | `true` | `migrate`: seed the two programmes when the rule table is empty |
 | `LOG_FORMAT` / `RUST_LOG` | pretty / `info,...` | `json` for one JSON object per line |
 
 ## Timeline
@@ -484,7 +553,7 @@ Planned as seven working days of 4 to 6 hours, plus one buffer day.
 | 5 | Wed 16 Dec | Parallel evaluation, outbound file, batch API | ✅ Done |
 | 6 | Thu 17 Dec | Audit trail (hash-chained table + Grafana Cloud), end-to-end test | ✅ Done |
 | 7 | Fri 18 Dec | Data generator, load test, documentation, demo | ✅ Done |
-| – | Sat 19 Dec | Buffer | – |
+| – | Sat 19 Dec | Buffer: split the scheduler into its own worker process (API + worker + migrate job) | ✅ Done |
 
 ## Troubleshooting
 
@@ -493,7 +562,10 @@ Planned as seven working days of 4 to 6 hours, plus one buffer day.
 | `oceanbase` stays `starting` | First boot takes 2 to 5 minutes; `docker compose logs -f oceanbase` until `boot success!`. |
 | `oceanbase` exits / `boot failed!` | Not enough memory. Raise the OrbStack memory limit to 8 GB or more, then `make reset && make up`. |
 | `/health/ready` returns 503 | OceanBase still booting or unreachable; check `make ps`. |
-| A file stays in `data/sftp/inbound` | It needs a `<name>.done` marker next to it. `POST /api/batches/scan?wait=true` shows the reason (`"outcome":"waiting"`). |
+| `app` / `worker` stay `created`, never start | They wait for `migrate` to exit 0. `docker compose logs migrate` shows why it failed. |
+| `scan?wait=true` returns 202 instead of the report | The worker is not running or still busy. `make ps`, `make logs-worker`; the `status_url` in the answer shows the request. |
+| A batch shows `FAILED` with "abandoned" | A worker stopped mid-batch; another worker took the file over after the lease and processed it. Look for the newer batch of the same file. |
+| A file stays in `data/sftp/inbound` | It needs a `<name>.done` marker next to it. `make scan` shows the reason (`"outcome":"waiting"`); `"in_progress"` means another worker holds its claim. |
 | Batch `FAILED` | `GET /api/batches/{id}` shows `error`; `.../rejections` lists bad rows. Fix the file and upload it again to retry. |
 | `/api/audit/export` shows `HTTP 401/403` | Wrong Loki User/token, or the token lacks `logs:write` (see Grafana section). |
 | `429 Too Many Requests` pulling images | Docker Hub's anonymous pull limit. `docker login`, or wait. |

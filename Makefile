@@ -97,7 +97,11 @@ e2e: ## End-to-end test against OceanBase + SFTP (needs `make up-infra`)
 # ---- Demo ----
 
 demo-data: dirs ## Drop a 10,000-customer December file into the SFTP inbound folder
+ifdef period
+	cargo run --release --bin gen-data -- --customers 10000 --invalid 20 --period ${period} --out ./data/sftp/inbound
+else
 	cargo run --release --bin gen-data -- --customers 10000 --invalid 20 --out ./data/sftp/inbound
+endif
 
 scan: ## Ask the worker to process inbound files now (instead of waiting for its schedule)
 	curl -s -X POST -H "X-Actor: $${USER:-make}" "localhost:8080/api/batches/scan?wait=true"; echo
